@@ -1,0 +1,889 @@
+#!/usr/bin/env python3
+"""Collect one JSON snapshot of CI/CD statuses from every configured source.
+
+No third-party dependencies. Runs on a timer from the Omarchy shell, so it
+must always print exactly one JSON object to stdout and exit 0 — errors are
+reported inside the snapshot, never as a crash.
+
+Providers are plugins: every ``*.py`` file in this plugin's ``providers/``
+directory (and in ``~/.config/everything-green/providers/``) is loaded and
+registered under its ``PROVIDER`` name. See ``providers/github.py``
+for the contract, or the "Writing a provider" section of the README.
+
+Snapshot shape:
+    {
+      "ok": true,
+      "generatedAt": 1755550000,
+      "configPath": "/home/user/.config/everything-green/config.toml",
+      "configHint": "",                    # human hint when config is missing/broken
+      "providers": ["argocd", "github", ...],
+      "pollIntervalSec": 0,                # tick the config asks for, 0 = widget setting
+      "sources": [
+        {
+          "id": "github:owner/repo@main",
+          "provider": "github",
+          "label": "owner/repo",
+          "status": "success",             # see STATUSES below
+          "detail": "CI #142 · push",
+          "branch": "main",
+          "url": "https://github.com/...",
+          "finishedAt": 1755549000,        # epoch seconds or null
+          "error": null                    # message when status == "error"
+        }
+      ]
+    }
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import hashlib
+import importlib.util
+import json
+import os
+import selectors
+import shutil
+import signal
+import ssl
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Normalized status vocabulary every provider must map into. "error" is
+# reserved for the collector itself (fetch/config failures).
+STATUSES = (
+    "success",  # last run finished green
+    "failed",  # last run finished red
+    "warning",  # needs attention: unstable, manual gate, out of sync, ...
+    "running",  # a run is in flight
+    "pending",  # queued / created / waiting to start
+    "canceled",  # aborted or canceled
+    "unknown",  # no runs yet, or the provider could not tell
+    "error",  # the collector could not fetch this source
+)
+
+APP = "everything-green"
+PLUGIN_DIR = Path(__file__).resolve().parent
+USER_AGENT = "everything-green-omarchy-plugin"
+MIN_REFRESH_SEC = 15  # a faster tick only burns rate limit
+MAX_REFRESH_SEC = 3600
+
+# Hard caps on everything a remote server, a cache file, or a configured
+# command can make us allocate. Timeouts alone do not bound memory: a socket
+# timeout only limits the gap between two chunks, so a host that drips bytes
+# forever never trips one while the buffer grows without end.
+# Sizes are set from what the APIs actually send: the fattest real response
+# seen is a GitHub workflow run at ~15 KiB, and an Argo CD application with
+# many resources is the only thing that gets near six figures.
+#
+# An entry nothing has revalidated in CACHE_TTL_SEC belongs to a source that
+# is gone: cache keys are a hash of url+auth, so every config edit strands
+# one. Re-fetching a live entry that expired costs a single full response.
+MAX_RESPONSE_BYTES = 256 * 1024  # buffered per HTTP response
+MAX_CACHED_BODY_BYTES = 64 * 1024  # persisted per ETag cache entry
+MAX_CACHE_ENTRIES = 200  # kept per cache file, ETag and row caches alike
+CACHE_TTL_SEC = 24 * 3600  # kept since an entry was last used
+CACHE_TOUCH_SEC = 3600  # a 304 re-stamps an entry at most this often
+MAX_CONFIG_BYTES = 4 * 1024 * 1024  # parsed per config file
+MAX_SECRET_BYTES = 64 * 1024  # token_cmd output / token_file
+MAX_SOURCES = 200  # [[sources]] entries watched
+READ_CHUNK_BYTES = 64 * 1024
+
+# The read-back cap must sit above what a full cache file can legitimately
+# hold — every entry at its body cap plus ~1 KiB of etag/ts/JSON framing —
+# or the tightest cap silently defeats the cache. Derived (with 2x slack)
+# rather than asserted, so no tweak to one cap can desynchronize the others.
+MAX_CACHE_FILE_BYTES = 2 * MAX_CACHE_ENTRIES * (MAX_CACHED_BODY_BYTES + 1024)
+
+
+def config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+
+
+def default_config_path() -> Path:
+    env = os.environ.get("EVERYTHING_GREEN_CONFIG", "")
+    if env:
+        return Path(env).expanduser()
+    base = config_home() / APP
+    toml_path = base / "config.toml"
+    json_path = base / "config.json"
+    if not toml_path.exists() and json_path.exists():
+        return json_path
+    return toml_path
+
+
+def cache_dir() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if runtime and Path(runtime).is_dir():
+        return Path(runtime) / APP
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APP
+
+
+def iso_to_epoch(value) -> int | None:
+    """Parse an ISO-8601 timestamp (GitHub/GitLab/Argo style) to epoch seconds."""
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp())
+
+
+class ProviderFail(Exception):
+    """A clean, user-facing provider failure ("authentication failed", ...)."""
+
+
+def drain_capped(next_chunk, limit: int, overflow: Exception) -> bytes:
+    """Accumulate chunks from ``next_chunk()`` until it returns b"", raising
+    ``overflow`` once more than ``limit`` bytes have arrived. One owner for
+    the size accounting; callers differ only in how they wait for a chunk and
+    in what an overflow is called."""
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        chunk = next_chunk()
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        size += len(chunk)
+        if size > limit:
+            raise overflow
+
+
+def read_capped(stream, limit: int, deadline: float) -> bytes:
+    """Read a response body of at most ``limit`` bytes, taking no longer than
+    ``deadline``. Raises ProviderFail rather than returning a truncated body:
+    a half-read JSON document is not something a provider should interpret.
+    read1() returns what has arrived instead of blocking for a full buffer,
+    which is what lets the deadline be checked between chunks at all."""
+
+    def next_chunk() -> bytes:
+        if time.monotonic() > deadline:
+            raise ProviderFail("response did not finish in time")
+        return stream.read1(READ_CHUNK_BYTES)
+
+    return drain_capped(
+        next_chunk,
+        limit,
+        ProviderFail(f"response is larger than {limit // 1024} KiB"),
+    )
+
+
+def run_capped(argv: list, timeout: float, limit: int) -> tuple[int, str]:
+    """Run ``argv`` under both a wall-clock deadline and a cap on how much of
+    its output we buffer, and return (exit code, stdout). The child gets its
+    own process group so a shell that spawns helpers is killed with them.
+    stderr is discarded: it is the most likely place for a secret to leak.
+    Every failure is an OSError or a SubprocessError (overflow included, like
+    the deadline's TimeoutExpired), so callers catch exactly those two."""
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True
+    ) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+
+                def next_chunk() -> bytes:
+                    left = deadline - time.monotonic()
+                    # A silent child never becomes readable, so the wait needs
+                    # its own deadline: unlike a socket, a pipe has no timeout.
+                    if left <= 0 or not selector.select(left):
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    return proc.stdout.read1(READ_CHUNK_BYTES)
+
+                out = drain_capped(
+                    next_chunk,
+                    limit,
+                    # A neutral exception: this utility does not know who is
+                    # calling. The boundary that runs the command turns it
+                    # into a ProviderFail with its own framing.
+                    subprocess.SubprocessError(
+                        f"command wrote more than {limit // 1024} KiB"
+                    ),
+                )
+            code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            # start_new_session made the child its own group leader, so this
+            # takes any helpers it spawned with it. Popen.__exit__ reaps.
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+    return code, out.decode("utf-8", "replace")
+
+
+def read_file_capped(path, limit: int) -> bytes | None:
+    """Read a whole file of at most ``limit`` bytes, or None when it is
+    bigger. OSError escapes: every caller reports that its own way.
+    ``read(n)`` allocates all ``n`` bytes up front, so a regular file is
+    read at its fstat size instead of the cap: the caps are MiBs, the files
+    are KiBs. Anything unsized (a pipe via token_file) gets the plain capped
+    read, and a file that grew past its stat counts as unreadable."""
+    with open(path, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raw = handle.read(limit + 1)
+            return None if len(raw) > limit else raw
+        if info.st_size > limit:
+            return None
+        raw = handle.read(info.st_size + 1)
+    return None if len(raw) > info.st_size else raw
+
+
+def refresh_interval(value, default: int = 0) -> int:
+    """Normalize a ``refresh_interval_sec`` setting. 0 (the default) means
+    "fetch on every tick"; anything else is clamped to 15s..1h. Garbage falls
+    back to ``default`` rather than raising: config is user input."""
+    if value is None:
+        return default
+    try:
+        seconds = int(float(value))
+    except (TypeError, ValueError):
+        return default
+    if seconds <= 0:
+        return 0
+    return max(MIN_REFRESH_SEC, min(MAX_REFRESH_SEC, seconds))
+
+
+def entry_age(entry: dict, now: int) -> int:
+    """Seconds since a cache entry was last stamped. A missing or junk
+    ``ts`` counts as epoch 0, i.e. maximally old."""
+    return now - int(entry.get("ts") or 0)
+
+
+def trim_entries(entries: dict) -> dict:
+    """Drop what a cache does not need: entries past the TTL, then the oldest
+    of what remains until MAX_CACHE_ENTRIES fit. Applied on load as well as on
+    save, so a file that grew elsewhere — or filled up with keys whose source
+    was edited away — is never held in full."""
+    now = int(time.time())
+    fresh = [
+        (key, value)
+        for key, value in entries.items()
+        if isinstance(value, dict) and entry_age(value, now) <= CACHE_TTL_SEC
+    ]
+    if len(fresh) == len(entries) and len(fresh) <= MAX_CACHE_ENTRIES:
+        return entries  # the common case: nothing to drop, nothing to rebuild
+    fresh.sort(key=lambda kv: entry_age(kv[1], now))  # youngest first
+    return dict(fresh[:MAX_CACHE_ENTRIES])
+
+
+def save_json_cache(path: Path, entries: dict):
+    """Write a cache file atomically, trimmed to what a cache may hold.
+    Never raises: a cache we cannot write is a cache we do without."""
+    entries = trim_entries(entries)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(entries))
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def read_json_cache(path: Path) -> dict:
+    """Our own cache file, but still parsed defensively: it lives in a
+    world-writable runtime dir, an oversized one is discarded rather than
+    read, and what survives is trimmed the same way writing it would."""
+    try:
+        raw = read_file_capped(path, MAX_CACHE_FILE_BYTES)
+        if raw is None:
+            return {}
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return trim_entries(data)
+
+
+class JsonCache:
+    """A dict of ``{key: {..., "ts": epoch}}`` behind a JSON file, trimmed to
+    MAX_CACHE_ENTRIES and the TTL both coming in and going out. Subclasses
+    decide what an entry holds and how its key is derived."""
+
+    def __init__(self, path: Path, enabled: bool = True):
+        self.path = path
+        self.enabled = enabled
+        self.dirty = False
+        self.entries: dict = read_json_cache(path) if enabled else {}
+
+    def save(self):
+        if not self.enabled or not self.dirty:
+            return
+        save_json_cache(self.path, self.entries)
+
+    def touch(self, key: str):
+        """Mark an entry as still in use. The TTL measures time since last
+        *use*, not last write — an entry that revalidates happily every
+        minute must not be dropped once a day anyway. Re-stamped at most once
+        per CACHE_TOUCH_SEC: dirtying the cache on every use would rewrite
+        the whole file each tick just to move timestamps, and hourly
+        precision is plenty against a 24h TTL."""
+        entry = self.entries.get(key)
+        if not isinstance(entry, dict):
+            return
+        now = int(time.time())
+        if entry_age(entry, now) >= CACHE_TOUCH_SEC:
+            entry["ts"] = now
+            self.dirty = True
+
+
+class HttpCache(JsonCache):
+    """Tiny ETag cache so polling every minute stays cheap and rate-limit
+    friendly (a GitHub 304 does not count against the API quota)."""
+
+    def key(self, url: str, auth: str) -> str:
+        return hashlib.sha256(f"{url}\n{auth}".encode()).hexdigest()
+
+    def get(self, key: str):
+        entry = self.entries.get(key)
+        return entry if isinstance(entry, dict) and "etag" in entry else None
+
+    def put(self, key: str, etag: str, body: str, size: int):
+        """Store a response body for later 304s. The per-entry size cap and
+        the disabled case live here as cache invariants, not caller
+        conventions: one fat source is simply not worth an entry in the
+        shared file. ``size`` is the body's length in bytes, which the
+        caller already knows from the wire — checking the cap must not cost
+        a re-encode of every response."""
+        if not self.enabled or size > MAX_CACHED_BODY_BYTES:
+            return
+        self.entries[key] = {"etag": etag, "body": body, "ts": int(time.time())}
+        self.dirty = True
+
+
+class RowCache(JsonCache):
+    """Remembers the last good row per source, so a source that sets its own
+    ``refresh_interval_sec`` is re-fetched only when it comes due. Error rows
+    are never stored: a failure retries on the very next tick."""
+
+    @staticmethod
+    def key(source: dict) -> str:
+        """Identify a source by its whole config, so editing any key (the
+        interval included) invalidates the entry instead of serving a row
+        that answers a different question."""
+        payload = json.dumps(source, sort_keys=True, default=str)
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    def fresh_row(self, key: str, interval: int, now: int):
+        """The cached row for ``key`` while it is younger than ``interval``."""
+        entry = self.entries.get(key)
+        if interval <= 0 or not isinstance(entry, dict):
+            return None
+        row = entry.get("row")
+        if not isinstance(row, dict):
+            return None
+        age = entry_age(entry, now)
+        return row if 0 <= age < interval else None
+
+    def put(self, key: str, row: dict, now: int):
+        entry = {"row": row, "ts": now}
+        # The same per-entry cap HttpCache.put enforces: the read-back cap on
+        # the shared file is derived from it, so no subclass may store an
+        # entry that could break that premise.
+        if not self.enabled or len(json.dumps(entry)) > MAX_CACHED_BODY_BYTES:
+            return
+        self.entries[key] = entry
+        self.dirty = True
+
+
+class Context:
+    """What a provider gets to work with. Keeps providers tiny: they build a
+    URL + headers, call ``get_json``, and map the response to a status."""
+
+    Fail = ProviderFail
+    quote = staticmethod(lambda text: urllib.parse.quote(str(text), safe=""))
+    iso_to_epoch = staticmethod(iso_to_epoch)
+
+    def __init__(self, timeout: float, cache: HttpCache):
+        self.timeout = timeout
+        self._cache = cache
+        # One lock per memo: each is held across a run_capped call (so a
+        # command runs once, not per thread), and a slow token_cmd must not
+        # also block every worker waiting on a CLI token.
+        self._token_cmd_results: dict = {}
+        self._token_cmd_lock = threading.Lock()
+        self._cli_token_results: dict = {}
+        self._cli_token_lock = threading.Lock()
+
+    # -- secrets ----------------------------------------------------------
+    def token(self, source: dict, *env_names: str) -> str | None:
+        """Resolve a secret for a source: inline ``token``, then ``token_cmd``,
+        ``token_file``, ``token_env``, then any of the provider's default
+        environment variable names."""
+        inline = source.get("token")
+        if inline:
+            return str(inline).strip()
+        cmd = source.get("token_cmd")
+        if cmd:
+            with self._token_cmd_lock:
+                if cmd not in self._token_cmd_results:
+                    try:
+                        code, out = run_capped(
+                            ["bash", "-lc", cmd], self.timeout, MAX_SECRET_BYTES
+                        )
+                        if code != 0:
+                            raise ProviderFail(f"token_cmd failed (exit {code})")
+                        self._token_cmd_results[cmd] = out.strip()
+                    except (OSError, subprocess.SubprocessError) as error:
+                        raise ProviderFail(f"token_cmd failed: {error}") from error
+                return self._token_cmd_results[cmd] or None
+        token_file = source.get("token_file")
+        if token_file:
+            try:
+                raw = read_file_capped(Path(token_file).expanduser(), MAX_SECRET_BYTES)
+            except OSError as error:
+                raise ProviderFail(f"could not read token_file: {error}") from error
+            if raw is None:
+                raise ProviderFail("token_file is too big to hold a token")
+            return raw.decode("utf-8", "replace").strip() or None
+        names = [source.get("token_env")] + list(env_names)
+        for name in names:
+            # No cap: an env value is already resident in this process.
+            if name and os.environ.get(name):
+                return os.environ[name].strip()
+        return None
+
+    def cli_token(self, argv: list) -> str | None:
+        """Best-effort token from a locally authenticated CLI, e.g.
+        ``["gh", "auth", "token"]``. Returns None when the binary is missing,
+        not logged in, or fails in any way — never raises — so providers can
+        fall through to anonymous access. Results are cached per run."""
+        key = tuple(str(part) for part in argv)
+        with self._cli_token_lock:
+            if key not in self._cli_token_results:
+                token = None
+                if key and shutil.which(key[0]):
+                    try:
+                        code, out = run_capped(
+                            list(key), self.timeout, MAX_SECRET_BYTES
+                        )
+                        output = out.strip()
+                        if code == 0 and output:
+                            token = output.splitlines()[0].strip() or None
+                    except (OSError, subprocess.SubprocessError):
+                        token = None
+                self._cli_token_results[key] = token
+            return self._cli_token_results[key]
+
+    @staticmethod
+    def basic_auth(username: str, secret: str) -> str:
+        raw = f"{username}:{secret}".encode()
+        return "Basic " + base64.b64encode(raw).decode()
+
+    # -- http -------------------------------------------------------------
+    def get_json(self, url: str, headers: dict | None = None, insecure: bool = False):
+        """GET ``url`` and decode JSON, with transparent ETag revalidation.
+        Raises ProviderFail with a short, token-free message on any error."""
+        headers = dict(headers or {})
+        headers.setdefault("Accept", "application/json")
+        headers.setdefault("User-Agent", USER_AGENT)
+        cache_key = self._cache.key(
+            url, headers.get("Authorization", "") or headers.get("PRIVATE-TOKEN", "")
+        )
+        cached = self._cache.get(cache_key)  # a disabled cache holds nothing
+        if cached:
+            headers["If-None-Match"] = cached["etag"]
+
+        ssl_context = ssl._create_unverified_context() if insecure else None
+        request = urllib.request.Request(url, headers=headers)
+        # One deadline covers the whole request: connect, headers and body
+        # share the timeout, so a slow server cannot stretch one request to
+        # twice the budget.
+        started = time.monotonic()
+        try:
+            with urllib.request.urlopen(
+                request, timeout=self.timeout, context=ssl_context
+            ) as response:
+                raw = read_capped(response, MAX_RESPONSE_BYTES, started + self.timeout)
+                body = raw.decode("utf-8", "replace")
+                etag = response.headers.get("ETag")
+                if etag:
+                    self._cache.put(cache_key, etag, body, size=len(raw))
+        except urllib.error.HTTPError as error:
+            error.close()  # an HTTPError is an open response: leaks the socket
+            if error.code == 304 and cached:
+                body = cached["body"]
+                self._cache.touch(cache_key)
+            else:
+                raise ProviderFail(self._http_error_message(error)) from error
+        except urllib.error.URLError as error:
+            reason = getattr(error, "reason", error)
+            if isinstance(reason, ssl.SSLError):
+                raise ProviderFail(
+                    "TLS verification failed (set insecure = true for "
+                    "self-signed certificates)"
+                ) from error
+            raise ProviderFail(f"network error: {reason}") from error
+        except TimeoutError as error:
+            raise ProviderFail(f"timed out after {self.timeout:.0f}s") from error
+
+        try:
+            return json.loads(body)
+        except ValueError as error:
+            raise ProviderFail("response was not valid JSON") from error
+
+    @staticmethod
+    def _http_error_message(error: urllib.error.HTTPError) -> str:
+        if error.code in (401, 403):
+            hint = "check the token"
+            try:  # GitHub rate limits also arrive as 403
+                if error.headers.get("X-RateLimit-Remaining") == "0":
+                    hint = "API rate limit exhausted; configure a token"
+            except AttributeError:
+                pass
+            return f"authentication failed (HTTP {error.code}; {hint})"
+        if error.code == 404:
+            return "not found (HTTP 404; check the source and token scopes)"
+        return f"HTTP {error.code}"
+
+
+# -- provider registry -----------------------------------------------------
+
+
+def canonical_names(registry: dict) -> list[str]:
+    """The sorted, deduplicated canonical provider names of a registry."""
+    return sorted(
+        {str(getattr(module, "PROVIDER", name)) for name, module in registry.items()}
+    )
+
+
+def provider_dirs(extra: list[str]) -> list[Path]:
+    dirs = [PLUGIN_DIR / "providers", config_home() / APP / "providers"]
+    dirs += [Path(path).expanduser() for path in extra]
+    return dirs
+
+
+def load_providers(extra_dirs: list[str]):
+    """Load provider plugins. Later directories win, so a user provider in
+    ~/.config/everything-green/providers/ overrides a bundled one."""
+    registry: dict = {}
+    errors: list[str] = []
+    for directory in provider_dirs(extra_dirs):
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.py")):
+            if path.name.startswith("_"):
+                continue
+            name = path.stem.replace("_", "-")
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    f"everything_green_providers.{path.stem}", path
+                )
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+            except Exception as error:  # a broken plugin must not kill the bar
+                errors.append(f"provider {path.name}: {error}")
+                continue
+            if not callable(getattr(module, "fetch", None)):
+                errors.append(f"provider {path.name}: no fetch() function")
+                continue
+            canonical = str(getattr(module, "PROVIDER", name)) or name
+            registry[canonical] = module
+            for alias in getattr(module, "ALIASES", ()) or ():
+                registry.setdefault(str(alias), module)
+    return registry, errors
+
+
+# -- config ----------------------------------------------------------------
+
+
+def load_config(path: Path):
+    """Return (config dict, hint string). A missing or broken config never
+    raises: the widget shows the hint instead."""
+    if not path.exists():
+        return {}, (
+            f"No config at {path} — copy config.example.toml from the "
+            "plugin folder there and list your pipelines."
+        )
+    try:
+        raw = read_file_capped(path, MAX_CONFIG_BYTES)
+        if raw is None:
+            return {}, (
+                f"{path.name} is larger than "
+                f"{MAX_CONFIG_BYTES // 1024} KiB — refusing to parse it."
+            )
+        if path.suffix == ".json":
+            return json.loads(raw) or {}, ""
+        try:
+            import tomllib
+        except ImportError:
+            return {}, (
+                "Python ≥ 3.11 is required for TOML configs — "
+                "use a config.json instead."
+            )
+        return tomllib.loads(raw.decode("utf-8")) or {}, ""
+    except (OSError, ValueError) as error:
+        return {}, f"Could not read {path.name}: {error}"
+
+
+def merged_sources(config: dict) -> list[dict]:
+    """Apply the global and [providers.<name>] defaults under each [[sources]]
+    entry. Precedence, narrowest first: source > [providers.<name>] > global.
+    Purely a merge: disabled and malformed entries are dropped here, and the
+    MAX_SOURCES cap is the caller's policy to apply on the result."""
+    provider_defaults = config.get("providers") or {}
+    global_interval = config.get("refresh_interval_sec")
+    sources: list[dict] = []
+    for entry in config.get("sources") or []:
+        if not isinstance(entry, dict) or entry.get("enabled") is False:
+            continue
+        provider = str(entry.get("provider", "")).strip()
+        defaults = provider_defaults.get(provider) or {}
+        merged = {**defaults, **entry} if isinstance(defaults, dict) else dict(entry)
+        merged["provider"] = provider
+        if "refresh_interval_sec" not in merged and global_interval is not None:
+            merged["refresh_interval_sec"] = global_interval
+        sources.append(merged)
+    return sources
+
+
+# -- collection ------------------------------------------------------------
+
+
+def source_key_hint(source: dict, index: int) -> str:
+    """Best-effort stable identity for a source when its provider could not
+    supply one (error rows). Mirrors the ``key`` conventions of the bundled
+    providers so a source keeps one id whether the fetch works or fails."""
+    for field in ("repo", "project", "app", "job", "server", "base_url"):
+        value = str(source.get(field) or "").strip().strip("/")
+        if value:
+            branch = str(source.get("branch") or "").strip()
+            return value + (f"@{branch}" if branch else "")
+    return str(index)
+
+
+def error_row(source: dict, index: int, message: str) -> dict:
+    provider = source.get("provider") or "?"
+    hint = source_key_hint(source, index)
+    label = str(source.get("label") or "")
+    if not label:
+        label = hint if hint != str(index) else provider
+    return {
+        "id": str(source.get("id") or f"{provider}:{hint}"),
+        "provider": provider,
+        "label": label,
+        "status": "error",
+        "detail": message,
+        "branch": str(source.get("branch") or ""),
+        "url": "",
+        "finishedAt": None,
+        "error": message,
+    }
+
+
+def collect_source(source: dict, index: int, registry: dict, ctx: Context) -> dict:
+    provider_name = source.get("provider", "")
+    module = registry.get(provider_name)
+    if module is None:
+        available = ", ".join(canonical_names(registry))
+        return error_row(
+            source,
+            index,
+            f"unknown provider '{provider_name}' "
+            f"(available: {available or 'none'})",
+        )
+    canonical = str(getattr(module, "PROVIDER", provider_name))
+    try:
+        result = module.fetch(source, ctx) or {}
+    except ProviderFail as error:
+        return error_row({**source, "provider": canonical}, index, str(error))
+    except Exception as error:  # bug in a provider plugin
+        return error_row(
+            {**source, "provider": canonical},
+            index,
+            f"provider crashed: {type(error).__name__}: {error}",
+        )
+
+    status = str(result.get("status", "unknown"))
+    if status not in STATUSES:
+        status = "unknown"
+    key = str(result.get("key") or source.get("id") or index)
+    return {
+        "id": str(source.get("id") or f"{canonical}:{key}"),
+        "provider": canonical,
+        "label": str(source.get("label") or result.get("label") or key),
+        "status": status,
+        "detail": str(result.get("detail") or ""),
+        "branch": str(result.get("branch") or source.get("branch") or ""),
+        "url": str(result.get("url") or ""),
+        "finishedAt": result.get("finished_at"),
+        "error": None,
+    }
+
+
+def collect(args) -> dict:
+    config_path = (
+        Path(args.config).expanduser() if args.config else default_config_path()
+    )
+    config, config_hint = load_config(config_path)
+    registry, provider_errors = load_providers(args.providers_dir)
+    sources = merged_sources(config)
+    truncated = len(sources) > MAX_SOURCES
+    sources = sources[:MAX_SOURCES]
+
+    truncated_hint = (
+        f"Only the first {MAX_SOURCES} [[sources]] are watched." if truncated else ""
+    )
+    no_sources_hint = (
+        ""
+        if sources
+        else (
+            f"{config_path.name} has no [[sources]] yet — list the "
+            "pipelines you want to watch."
+        )
+    )
+    provider_hint = provider_errors[0] if provider_errors else ""
+    # configHint is one slot in the snapshot: first applicable candidate
+    # wins, broadest problem first.
+    hint = config_hint or truncated_hint or no_sources_hint or provider_hint
+
+    cache = HttpCache(cache_dir() / "http-cache.json", enabled=not args.no_cache)
+    rows_cache = RowCache(cache_dir() / "rows.json", enabled=not args.no_cache)
+    ctx = Context(timeout=args.timeout, cache=cache)
+
+    # A source with its own refresh_interval_sec is served from the row cache
+    # until it comes due; everything else is fetched on every tick.
+    now = int(time.time())
+    intervals = [
+        refresh_interval(source.get("refresh_interval_sec")) for source in sources
+    ]
+    # Only a source with an interval can ever hit the row cache, so only
+    # those pay for the serialize-and-hash key.
+    keys = [
+        RowCache.key(source) if interval > 0 else ""
+        for source, interval in zip(sources, intervals)
+    ]
+    rows: list = [None] * len(sources)
+    due: list[int] = []
+    for index in range(len(sources)):
+        cached = rows_cache.fresh_row(keys[index], intervals[index], now)
+        if cached is None:
+            due.append(index)
+        else:
+            rows[index] = cached
+
+    if due:
+        workers = max(1, min(8, len(due)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(collect_source, sources[index], index, registry, ctx): index
+                for index in due
+            }
+            deadline = time.monotonic() + args.budget
+            for future in futures:
+                index = futures[future]
+                remaining = max(0.1, deadline - time.monotonic())
+                try:
+                    rows[index] = future.result(timeout=remaining)
+                except concurrent.futures.TimeoutError:
+                    future.cancel()
+                    rows[index] = error_row(
+                        sources[index], index, f"timed out after {args.budget:.0f}s"
+                    )
+                except Exception as error:
+                    rows[index] = error_row(sources[index], index, str(error))
+        for index in due:
+            row = rows[index]
+            if intervals[index] > 0 and row and row.get("status") != "error":
+                rows_cache.put(keys[index], row, now)
+    cache.save()
+    rows_cache.save()
+
+    return {
+        "ok": True,
+        "generatedAt": int(time.time()),
+        "configPath": str(config_path),
+        "configHint": hint,
+        "providers": canonical_names(registry),
+        "pollIntervalSec": min(intervals) if intervals else 0,
+        "sources": rows,
+    }
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--config",
+        default="",
+        help="path to config.toml/.json (default: "
+        "~/.config/everything-green/config.toml)",
+    )
+    parser.add_argument(
+        "--timeout", type=float, default=8.0, help="per-request timeout in seconds"
+    )
+    parser.add_argument(
+        "--budget", type=float, default=20.0, help="total time budget in seconds"
+    )
+    parser.add_argument(
+        "--providers-dir",
+        action="append",
+        default=[],
+        help="extra provider plugin directory (repeatable)",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="skip the ETag and refresh-interval caches",
+    )
+    parser.add_argument(
+        "--list-providers",
+        action="store_true",
+        help="print the loaded provider plugins and exit",
+    )
+    args = parser.parse_args(argv)
+
+    if args.list_providers:
+        registry, errors = load_providers(args.providers_dir)
+        listing = {
+            "providers": {
+                name: {
+                    "module": getattr(module, "__file__", "?"),
+                    "canonical": str(getattr(module, "PROVIDER", name)),
+                    "doc": (
+                        (module.__doc__ or "").strip().splitlines()[0]
+                        if module.__doc__
+                        else ""
+                    ),
+                }
+                for name, module in sorted(registry.items())
+            },
+            "errors": errors,
+        }
+        print(json.dumps(listing, indent=2))
+        return 0
+
+    try:
+        snapshot = collect(args)
+    except Exception as error:  # absolute last resort: still emit JSON
+        snapshot = {
+            "ok": False,
+            "generatedAt": int(time.time()),
+            "configPath": "",
+            "configHint": f"collector crashed: {type(error).__name__}: {error}",
+            "providers": [],
+            "pollIntervalSec": 0,
+            "sources": [],
+        }
+    print(json.dumps(snapshot))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

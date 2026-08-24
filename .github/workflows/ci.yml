@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: ["master"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Collector and provider tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Model.js checks
+        run: node tests/model_check.js
+
+      - name: Manifest checks
+        run: |
+          jq -e '.schemaVersion == 1' manifest.json
+          jq -e 'has("id") and has("name") and has("version") and has("kinds") and has("entryPoints")' manifest.json
+          test -f "$(jq -r '.entryPoints.barWidget' manifest.json)"
+          jq -e '.barWidget.defaultSection as $s | ["left","center","right"] | index($s) != null' manifest.json

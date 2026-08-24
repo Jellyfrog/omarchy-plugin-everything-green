@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "id": "jellyfrog.everything-green",
+  "name": "Everything Green",
+  "version": "1.1.0",
+  "author": "Jellyfrog",
+  "license": "MIT",
+  "description": "The latest CI/CD statuses — GitHub Actions, GitLab CI, Argo CD, Jenkins, and your own providers — as one glyph in the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Everything Green",
+    "description": "One glyph that tells you whether every watched pipeline is green, with a panel of per-pipeline details and a provider plugin system.",
+    "category": "Info",
+    "aliases": [
+      "ci",
+      "pipelines",
+      "builds",
+      "green",
+      "status"
+    ],
+    "allowMultiple": true,
+    "defaultSection": "right"
+  }
+}
