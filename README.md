@@ -286,7 +286,7 @@ chunked response declares no length, and a hostile host can under-report a
 | A row's id | 200 bytes |
 | A row's URL | 1 KiB, `http(s)` only — a longer one is dropped, never cut |
 | The config hint | 400 bytes |
-| The whole snapshot | derived from the field caps, so 200 full rows always fit |
+| The whole snapshot | ~430 KiB — a consequence of the field caps, not a separate check |
 
 The response cap is sized from what the APIs actually send: the largest body
 seen in a live cache was 15 KiB.

@@ -39,7 +39,8 @@ var MAX_ID_CHARS = 200
 var MAX_PROVIDER_CHARS = 64
 var MAX_URL_CHARS = 1024
 var MAX_HINT_CHARS = 400
-var MAX_PATH_CHARS = 1024
+var MAX_PATH_CHARS = 1024        // no collector counterpart: configPath is local
+var MAX_CLEAN_INPUT_CHARS = 8192
 var MAX_EPOCH_SEC = 4102444800  // 2100-01-01
 
 // One line, at most `limit` characters. The panel renders these as
@@ -47,11 +48,13 @@ var MAX_EPOCH_SEC = 4102444800  // 2100-01-01
 // whitespace is what keeps a remote name from growing its row. The collector
 // already does this in bytes; repeating it here costs nothing and means a
 // stale or hand-written snapshot cannot reach the panel unbounded.
+// Only the first MAX_CLEAN_INPUT_CHARS are looked at: this runs on the GUI
+// thread, and collapsing a whole 256 KiB value to keep 240 characters of it
+// would stall the bar for milliseconds.
 function cleanText(value, limit) {
   if (value === undefined || value === null) return ""
-  var text = String(value).replace(/\s+/g, " ").replace(/^\s|\s$/g, "")
-  if (text.length <= limit) return text
-  return text.substring(0, Math.max(0, limit - 1)) + "…"
+  var text = String(value).substring(0, MAX_CLEAN_INPUT_CHARS).replace(/\s+/g, " ").trim()
+  return text.length <= limit ? text : text.substring(0, limit - 1) + "…"
 }
 
 // The only URL the panel may hand to omarchy-launch-browser, or "". That
@@ -227,8 +230,8 @@ function verdictTitle(sources, configHint) {
   return "No recent runs"
 }
 
-function relativeTime(epochSeconds, nowMs) {
-  var seconds = Number(epochSeconds)
+function relativeTime(epoch, nowMs) {
+  var seconds = Number(epoch)
   if (!isFinite(seconds) || seconds <= 0) return ""
   var delta = Math.max(0, Math.floor(nowMs / 1000) - seconds)
   if (delta < 60) return "just now"
@@ -253,7 +256,7 @@ function firstBroken(sources) {
   var list = sources || []
   for (var i = 0; i < list.length; i++) {
     var status = String(list[i].status || "")
-    if ((status === "failed" || status === "error") && safeUrl(list[i].url)) return list[i]
+    if ((status === "failed" || status === "error") && list[i].url) return list[i]
   }
   return null
 }
@@ -277,8 +280,7 @@ function transitionMessages(previousSources, nextSources) {
     if (now !== "failed" && now !== "error") continue
     if (was === undefined || was === now) continue
     if (was === "failed" || was === "error") continue
-    messages.push(cleanText(row.label || row.id, MAX_LABEL_CHARS)
-      + (now === "error" ? " could not be checked" : " went red"))
+    messages.push(String(row.label || row.id) + (now === "error" ? " could not be checked" : " went red"))
   }
   if (alarming(previousSources) && !alarming(list) && counts(list).success > 0 && counts(list).total > 0)
     messages.push("Everything is green again")

@@ -55,9 +55,8 @@ Panel {
     if (root.hostWidget && root.hostWidget.refresh) root.hostWidget.refresh()
   }
 
-  // Model.safeUrl is the gate, not a formality: omarchy-launch-browser hands
-  // its argument to the browser as argv, so a row URL that is not http(s)
-  // would be opened as written — or, with a leading "-", read as a flag.
+  // Re-checked at the point we shell out, even though parseSnapshot already
+  // normalized every row: this is the boundary that has consequences.
   function openRow(row) {
     var url = row ? Model.safeUrl(row.url) : ""
     if (url !== "") Quickshell.execDetached(["omarchy-launch-browser", url])
@@ -215,7 +214,7 @@ Panel {
                 required property var modelData
 
                 readonly property string rowStatus: String(modelData.status || "unknown")
-                readonly property bool clickable: Model.safeUrl(modelData.url) !== ""
+                readonly property bool clickable: !!modelData.url
 
                 width: content.width
                 implicitHeight: rowLabels.implicitHeight + Style.space(12)

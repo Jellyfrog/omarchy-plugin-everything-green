@@ -143,15 +143,15 @@ assert.strictEqual(dirty.sources[0].url, "")
 assert.strictEqual(dirty.sources[1].url, "https://x/1")
 assert.ok(!dirty.configHint.includes("\n"))
 
-// firstBroken skips a row whose url the gate rejected
+// firstBroken skips the row whose url normalizeRow rejected. The invariant
+// lives in normalizeRow, so this is asserted on parseSnapshot output — that
+// is the only way rows ever reach firstBroken.
 assert.strictEqual(Model.firstBroken(dirty.sources).id, "r1")
-assert.strictEqual(
-  Model.firstBroken([{ id: "a", status: "failed", url: "javascript:alert(1)" }]), null)
 
-// a notification body is capped before it reaches the daemon
-assert.ok(Model.transitionMessages(
-  [{ id: "a", status: "success" }],
-  [{ id: "a", status: "failed", label: "L".repeat(500) }]
-)[0].length <= Model.MAX_LABEL_CHARS + " went red".length)
+// a notification body inherits the label cap from the same normalization
+const wasGreen = dirty.sources.map(r => Object.assign({}, r, { status: "success" }))
+const notified = Model.transitionMessages(wasGreen, dirty.sources)
+assert.ok(notified.length > 0)
+assert.ok(notified.every(m => m.length <= Model.MAX_LABEL_CHARS + " could not be checked".length))
 
 console.log("model_check: all assertions passed")

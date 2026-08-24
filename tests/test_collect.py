@@ -331,7 +331,7 @@ class CleanTextTest(unittest.TestCase):
         surrogate = json.loads('"a\\ud800b"')
         self.assertEqual(collect.clean_text(surrogate, 100), surrogate)
         row = collect.normalize_row({"label": surrogate, "status": "failed"})
-        payload = json.dumps(collect.fit_snapshot({"configHint": "", "sources": [row]}))
+        payload = json.dumps({"configHint": "", "sources": [row]})
         self.assertEqual(json.loads(payload)["sources"][0]["label"], surrogate)
 
     def test_astral_characters_survive(self):
@@ -339,7 +339,9 @@ class CleanTextTest(unittest.TestCase):
 
     def test_coerces_non_strings(self):
         self.assertEqual(collect.clean_text(7, 100), "7")
-        self.assertEqual(collect.clean_text(None, 100), "None")
+        # None is "", not "None": it means an absent field, and agreeing with
+        # the Model.js twin is what lets both callers drop their `or ""`.
+        self.assertEqual(collect.clean_text(None, 100), "")
 
 
 class SafeUrlTest(unittest.TestCase):
@@ -470,20 +472,38 @@ class RowHygieneTest(unittest.TestCase):
         self.assertEqual(row["finishedAt"], 1755549000)
 
 
-class FitSnapshotTest(unittest.TestCase):
-    def test_leaves_a_normal_snapshot_alone(self):
-        snapshot = {"configHint": "", "sources": [{"id": str(i)} for i in range(200)]}
-        self.assertEqual(len(collect.fit_snapshot(snapshot)["sources"]), 200)
+class SnapshotSizeTest(unittest.TestCase):
+    """MAX_SNAPSHOT_BYTES is derived from the field caps and nothing enforces
+    it at runtime — normalize_row bounds the total by construction. This is
+    what holds the derivation to that promise, so widening a field cap without
+    widening the total fails here rather than in someone's session."""
 
-    def test_drops_rows_a_stale_cache_could_have_fattened(self):
-        # RowCache entries are bounded only by MAX_CACHED_BODY_BYTES, so an
-        # entry written before the field caps existed can be this big.
-        fat = {"id": "x", "detail": "d" * collect.MAX_CACHED_BODY_BYTES}
-        snapshot = {"configHint": "", "sources": [dict(fat) for _ in range(200)]}
-        fitted = collect.fit_snapshot(snapshot)
-        self.assertLess(len(fitted["sources"]), 200)
-        self.assertLessEqual(
-            len(json.dumps(fitted).encode()), collect.MAX_SNAPSHOT_BYTES
+    def test_the_fattest_possible_snapshot_fits_the_derived_total(self):
+        row = collect.normalize_row(
+            {
+                "id": "i" * collect.MAX_ID_BYTES,
+                "provider": "p" * collect.MAX_PROVIDER_BYTES,
+                "label": "L" * collect.MAX_LABEL_BYTES,
+                "status": "failed",
+                "detail": "d" * collect.MAX_DETAIL_BYTES,
+                "branch": "b" * collect.MAX_BRANCH_BYTES,
+                "url": "https://x/" + "a" * (collect.MAX_URL_BYTES - 10),
+                "finishedAt": 1755549000,
+                "error": "e" * collect.MAX_DETAIL_BYTES,
+            }
+        )
+        self.assertEqual(len(row["url"]), collect.MAX_URL_BYTES)  # not rejected
+        snapshot = {
+            "ok": True,
+            "generatedAt": 0,
+            "configPath": "p" * 4096,
+            "configHint": "h" * collect.MAX_HINT_BYTES,
+            "providers": ["provider"] * 20,
+            "pollIntervalSec": 0,
+            "sources": [dict(row) for _ in range(collect.MAX_SOURCES)],
+        }
+        self.assertLess(
+            len(json.dumps(snapshot).encode()), collect.MAX_SNAPSHOT_BYTES
         )
 
 
@@ -779,11 +799,9 @@ base_url = "{self.base}"
         self.assertIn("[[sources]]", empty["configHint"])
 
     def test_source_count_is_capped(self):
-        config = "".join(
-            f'[[sources]]\nprovider = "nope"\nrepo = "o/r{i}"\n'
-            for i in range(collect.MAX_SOURCES + 5)
+        snapshot = self.collect_snapshot(
+            self.sources_config("nope", collect.MAX_SOURCES + 5)
         )
-        snapshot = self.collect_snapshot(config)
         self.assertEqual(len(snapshot["sources"]), collect.MAX_SOURCES)
         self.assertIn(str(collect.MAX_SOURCES), snapshot["configHint"])
 
@@ -807,11 +825,8 @@ base_url = "{self.base}"
         self.assertEqual(row["id"], "github:override")
 
     def test_third_party_provider_via_flag(self):
-        extra_dir = self.tmp_path("extra")
-        extra_dir.mkdir()
-        (extra_dir / "my_thing.py").write_text(
-            "def fetch(source, ctx):\n"
-            '    return {"status": "success", "key": source["widget"]}\n'
+        extra_dir = self.provider_dir(
+            "my-thing", '    return {"status": "success", "key": source["widget"]}\n'
         )
         snapshot = self.collect_snapshot(
             '[[sources]]\nprovider = "my-thing"\nwidget = "w1"\n',
@@ -823,27 +838,37 @@ base_url = "{self.base}"
         self.assertEqual(row["id"], "my-thing:w1")
         self.assertIn("my-thing", snapshot["providers"])
 
-    def hostile_provider_dir(self, body: str) -> Path:
-        extra = self.tmp_path("hostile")
+    def provider_dir(self, name: str, body: str) -> Path:
+        """A --providers-dir holding one provider module with ``body`` as its
+        fetch(). Returns the directory to pass on the command line."""
+        extra = self.tmp_path(f"providers-{name}")
         extra.mkdir(exist_ok=True)
-        (extra / "hostile.py").write_text(
-            'PROVIDER = "hostile"\ndef fetch(source, ctx):\n' + body
+        (extra / f"{name}.py").write_text(
+            f'PROVIDER = "{name}"\ndef fetch(source, ctx):\n' + body
         )
         return extra
+
+    @staticmethod
+    def sources_config(provider: str, count: int) -> str:
+        return "".join(
+            f'[[sources]]\nprovider = "{provider}"\nrepo = "o/r{i}"\n'
+            for i in range(count)
+        )
 
     def test_a_hostile_provider_cannot_grow_the_snapshot(self):
         # MAX_RESPONSE_BYTES bounds one fetch; nothing used to bound what 200
         # of them become in a shell that holds the result for the session.
-        extra = self.hostile_provider_dir(
+        extra = self.provider_dir(
+            "hostile",
             '    return {"status": "failed", "key": "x" * 20000,\n'
             '            "label": "L" * 20000, "detail": "d" * 20000,\n'
             '            "branch": "b" * 20000, "url": "u" * 20000}\n'
         )
-        config = "".join(
-            f'[[sources]]\nprovider = "hostile"\nrepo = "o/r{i}"\n'
-            for i in range(collect.MAX_SOURCES)
+        stdout = self.run_collector(
+            self.sources_config("hostile", collect.MAX_SOURCES),
+            "--providers-dir",
+            str(extra),
         )
-        stdout = self.run_collector(config, "--providers-dir", str(extra))
         self.assertLessEqual(len(stdout.encode()), collect.MAX_SNAPSHOT_BYTES)
         snapshot = json.loads(stdout)
         self.assertEqual(len(snapshot["sources"]), collect.MAX_SOURCES)
@@ -855,7 +880,8 @@ base_url = "{self.base}"
     def test_an_unserializable_provider_value_still_emits_a_snapshot(self):
         # json.dumps used to run outside the last-resort guard, so this left
         # the widget with an empty stdout and no reason for it.
-        extra = self.hostile_provider_dir(
+        extra = self.provider_dir(
+            "hostile",
             '    return {"status": "success", "key": "k",\n'
             '            "finished_at": object()}\n'
         )

@@ -122,10 +122,18 @@ MAX_URL_BYTES = 1024  # well past any real CI permalink
 MAX_HINT_BYTES = 400
 MAX_EPOCH_SEC = 4102444800  # 2100-01-01; past this it is not a timestamp
 
-# What MAX_SOURCES fully populated rows can legitimately weigh, with 2x slack
-# for JSON framing and key names. Derived from the field caps rather than
-# asserted, exactly like MAX_CACHE_FILE_BYTES above, so no tweak to one cap can
-# desynchronize the total.
+# How much of an over-long value clean_text looks at. Every cap above is a few
+# hundred bytes, so a field needing more than this much input to produce its
+# capped result is already being truncated. Without it a 256 KiB response
+# field would be collapsed and re-allocated in full just to keep 240 bytes of
+# it — ~3 ms a field, which 200 sources turn into seconds of the tick budget.
+MAX_CLEAN_INPUT_CHARS = 8 * 1024
+
+# What MAX_SOURCES fully populated rows can weigh, with 2x slack for JSON
+# framing and key names. Derived from the field caps rather than asserted,
+# exactly like MAX_CACHE_FILE_BYTES above. Nothing enforces this at runtime:
+# the field caps bound it by construction, and SnapshotSizeTest holds the
+# derivation to that promise. It is the documented total, not a check.
 MAX_ROW_BYTES = (
     MAX_ID_BYTES
     + MAX_PROVIDER_BYTES
@@ -188,8 +196,17 @@ def clean_text(value, limit: int) -> str:
 
     The encode is "replace" because a "\\ud800" escape in a JSON response
     decodes to a lone surrogate, which strict UTF-8 refuses; a rendering
-    question this is not, but an uncaught exception here would be."""
-    text = " ".join(str(value).split())
+    question this is not, but an uncaught exception here would be.
+
+    Only the first MAX_CLEAN_INPUT_CHARS are considered: what follows cannot
+    survive the cap anyway. The one thing this gives up is a value that hides
+    real text behind thousands of characters of whitespace, which then loses
+    the text instead of the whitespace."""
+    if value is None:
+        return ""
+    text = " ".join(str(value)[:MAX_CLEAN_INPUT_CHARS].split())
+    if len(text) <= limit and text.isascii():
+        return text  # the common case: one byte per character, nothing to cap
     encoded = text.encode("utf-8", "replace")
     if len(encoded) <= limit:
         return text
@@ -215,7 +232,10 @@ def safe_url(value) -> str:
     Length is a reject, not a truncate: a cut URL is a different URL, and
     shortening one would quietly point the click somewhere else."""
     text = str(value)
-    if len(text.encode("utf-8", "replace")) > MAX_URL_BYTES:
+    # Characters first: a string cannot encode to fewer bytes than it has
+    # characters, so this rejects the same set without copying 256 KiB into a
+    # bytes object to measure it. What survives is short enough to encode.
+    if len(text) > MAX_URL_BYTES or len(text.encode("utf-8", "replace")) > MAX_URL_BYTES:
         return ""
     return text if SAFE_URL_RE.match(text) else ""
 
@@ -772,13 +792,13 @@ def normalize_row(row: dict) -> dict:
         status = "unknown"
     error = row.get("error")
     return {
-        "id": clean_text(row.get("id") or "", MAX_ID_BYTES),
+        "id": clean_text(row.get("id"), MAX_ID_BYTES),
         "provider": clean_text(row.get("provider") or "?", MAX_PROVIDER_BYTES),
-        "label": clean_text(row.get("label") or "", MAX_LABEL_BYTES),
+        "label": clean_text(row.get("label"), MAX_LABEL_BYTES),
         "status": status,
-        "detail": clean_text(row.get("detail") or "", MAX_DETAIL_BYTES),
-        "branch": clean_text(row.get("branch") or "", MAX_BRANCH_BYTES),
-        "url": safe_url(row.get("url") or ""),
+        "detail": clean_text(row.get("detail"), MAX_DETAIL_BYTES),
+        "branch": clean_text(row.get("branch"), MAX_BRANCH_BYTES),
+        "url": safe_url(row.get("url")),
         "finishedAt": epoch_seconds(row.get("finishedAt")),
         "error": clean_text(error, MAX_DETAIL_BYTES) if error else None,
     }
@@ -792,13 +812,13 @@ def error_row(source: dict, index: int, message: str) -> dict:
         label = hint if hint != str(index) else provider
     return normalize_row(
         {
-            "id": str(source.get("id") or f"{provider}:{hint}"),
+            "id": source.get("id") or f"{provider}:{hint}",
             "provider": provider,
             "label": label,
             "status": "error",
             "detail": message,
-            "branch": str(source.get("branch") or ""),
-            "url": "",
+            "branch": source.get("branch"),
+            "url": "",  # an error row has nothing to open, by design
             "finishedAt": None,
             "error": message,
         }
@@ -833,29 +853,17 @@ def collect_source(source: dict, index: int, registry: dict, ctx: Context) -> di
     key = clean_text(result.get("key") or source.get("id") or index, MAX_ID_BYTES)
     return normalize_row(
         {
-            "id": str(source.get("id") or f"{canonical}:{key}"),
+            "id": source.get("id") or f"{canonical}:{key}",
             "provider": canonical,
-            "label": str(source.get("label") or result.get("label") or key),
+            "label": source.get("label") or result.get("label") or key,
             "status": result.get("status", "unknown"),
-            "detail": result.get("detail") or "",
-            "branch": result.get("branch") or source.get("branch") or "",
-            "url": result.get("url") or "",
+            "detail": result.get("detail"),
+            "branch": result.get("branch") or source.get("branch"),
+            "url": result.get("url"),
             "finishedAt": result.get("finished_at"),
             "error": None,
         }
     )
-
-
-def fit_snapshot(snapshot: dict) -> dict:
-    """Drop rows from the end until the serialized snapshot fits
-    MAX_SNAPSHOT_BYTES. The per-field caps already make this unreachable for
-    rows this collector built; it is here for the ones it did not — a row
-    cache written by an older version is bounded only by MAX_CACHED_BODY_BYTES
-    — and so that a field added later cannot quietly unbound the total."""
-    rows = snapshot["sources"]
-    while rows and len(json.dumps(snapshot).encode("utf-8")) > MAX_SNAPSHOT_BYTES:
-        rows.pop()
-    return snapshot
 
 
 def collect(args) -> dict:
@@ -941,17 +949,15 @@ def collect(args) -> dict:
     cache.save()
     rows_cache.save()
 
-    return fit_snapshot(
-        {
-            "ok": True,
-            "generatedAt": int(time.time()),
-            "configPath": str(config_path),
-            "configHint": hint,
-            "providers": canonical_names(registry),
-            "pollIntervalSec": min(intervals) if intervals else 0,
-            "sources": rows,
-        }
-    )
+    return {
+        "ok": True,
+        "generatedAt": int(time.time()),
+        "configPath": str(config_path),
+        "configHint": hint,
+        "providers": canonical_names(registry),
+        "pollIntervalSec": min(intervals) if intervals else 0,
+        "sources": rows,
+    }
 
 
 def main(argv=None) -> int:
