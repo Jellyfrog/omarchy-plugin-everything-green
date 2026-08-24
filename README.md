@@ -5,7 +5,7 @@ watches the CI/CD pipelines you pick and shows their latest status. GitHub
 Actions, GitLab CI, Argo CD, and Jenkins work out of the box. Anything else
 can be added as a drop-in provider plugin.
 
-![The Everything Green panel, listing three pipelines with their status, age, and latest run](docs/panel.png)
+![The Everything Green panel, listing three pipelines with their status, age, and latest run](preview.png)
 
 The bar shows one glyph for the whole verdict:  when every pipeline passed,
  2 when two of them are red. The panel lists each pipeline with its

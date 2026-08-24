@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "jellyfrog.everything-green",
   "name": "Everything Green",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "Jellyfrog",
   "license": "MIT",
   "description": "The latest CI/CD statuses — GitHub Actions, GitLab CI, Argo CD, Jenkins, and your own providers — as one glyph in the Omarchy bar.",
