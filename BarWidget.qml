@@ -65,7 +65,8 @@ BarWidget {
 
   function openFirstBroken() {
     var row = Model.firstBroken(root.sources)
-    if (row) Quickshell.execDetached(["omarchy-launch-browser", String(row.url)])
+    var url = row ? Model.safeUrl(row.url) : ""
+    if (url !== "") Quickshell.execDetached(["omarchy-launch-browser", url])
     else root.togglePanel()
   }
 

@@ -55,8 +55,12 @@ Panel {
     if (root.hostWidget && root.hostWidget.refresh) root.hostWidget.refresh()
   }
 
+  // Model.safeUrl is the gate, not a formality: omarchy-launch-browser hands
+  // its argument to the browser as argv, so a row URL that is not http(s)
+  // would be opened as written — or, with a leading "-", read as a flag.
   function openRow(row) {
-    if (row && row.url) Quickshell.execDetached(["omarchy-launch-browser", String(row.url)])
+    var url = row ? Model.safeUrl(row.url) : ""
+    if (url !== "") Quickshell.execDetached(["omarchy-launch-browser", url])
   }
 
   function openFirstBroken() {
@@ -140,6 +144,7 @@ Panel {
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
               text: Model.glyph(root.overall)
+              textFormat: Text.PlainText
               color: root.statusColor(root.overall)
               font.family: root.fontFamily
               font.pixelSize: Style.font.display
@@ -159,6 +164,7 @@ Panel {
               Text {
                 width: parent.width
                 text: root.title
+                textFormat: Text.PlainText
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.title
@@ -169,6 +175,7 @@ Panel {
               Text {
                 width: parent.width
                 text: root.checkedLabel.toUpperCase()
+                textFormat: Text.PlainText
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
@@ -183,6 +190,7 @@ Panel {
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               text: Model.statusWord(root.overall)
+              textFormat: Text.PlainText
               color: root.statusColor(root.overall)
               font.family: root.fontFamily
               font.pixelSize: Style.font.title
@@ -207,7 +215,7 @@ Panel {
                 required property var modelData
 
                 readonly property string rowStatus: String(modelData.status || "unknown")
-                readonly property bool clickable: !!modelData.url
+                readonly property bool clickable: Model.safeUrl(modelData.url) !== ""
 
                 width: content.width
                 implicitHeight: rowLabels.implicitHeight + Style.space(12)
@@ -230,6 +238,7 @@ Panel {
                   width: Style.space(22)
                   horizontalAlignment: Text.AlignHCenter
                   text: Model.glyph(sourceRow.rowStatus)
+                  textFormat: Text.PlainText
                   color: root.statusColor(sourceRow.rowStatus)
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
@@ -247,6 +256,7 @@ Panel {
                   Text {
                     width: parent.width
                     text: String(sourceRow.modelData.label || sourceRow.modelData.id || "Pipeline")
+                    textFormat: Text.PlainText
                     color: root.foreground
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
@@ -260,6 +270,7 @@ Panel {
                     text: sourceRow.rowStatus === "error"
                       ? String(sourceRow.modelData.error || "could not fetch")
                       : Model.rowMeta(sourceRow.modelData, root.nowMs)
+                    textFormat: Text.PlainText
                     color: sourceRow.rowStatus === "error" ? root.urgent : root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
@@ -273,6 +284,7 @@ Panel {
                   anchors.rightMargin: Style.space(8)
                   anchors.verticalCenter: parent.verticalCenter
                   text: Model.statusWord(sourceRow.rowStatus)
+                  textFormat: Text.PlainText
                   color: root.statusColor(sourceRow.rowStatus)
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
@@ -286,11 +298,14 @@ Panel {
               visible: root.sources.length === 0
               width: parent.width
               text: root.configHint !== "" ? root.configHint : "Fetching pipeline statuses…"
+              textFormat: Text.PlainText
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
               horizontalAlignment: Text.AlignHCenter
               wrapMode: Text.WordWrap
+              maximumLineCount: 4
+              elide: Text.ElideRight
               topPadding: Style.space(10)
               bottomPadding: Style.space(10)
             }
@@ -300,10 +315,13 @@ Panel {
             visible: root.configHint !== "" && root.sources.length > 0
             width: parent.width
             text: root.configHint
+            textFormat: Text.PlainText
             color: root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
+            maximumLineCount: 4
+            elide: Text.ElideRight
           }
 
           Row {

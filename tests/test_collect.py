@@ -304,6 +304,189 @@ class CollectSourceTest(unittest.TestCase):
         self.assertIn("KeyError", row["error"])
 
 
+class CleanTextTest(unittest.TestCase):
+    """clean_text is the single owner of every string the snapshot carries."""
+
+    def test_flattens_to_one_line(self):
+        self.assertEqual(collect.clean_text("a\nb\tc", 100), "a b c")
+        self.assertEqual(collect.clean_text("  padded  ", 100), "padded")
+        self.assertEqual(collect.clean_text("a \r\n\n b", 100), "a b")
+
+    def test_truncates_by_bytes_and_marks_it(self):
+        out = collect.clean_text("x" * 1000, 20)
+        self.assertEqual(len(out.encode()), 20)
+        self.assertTrue(out.endswith("…"))
+
+    def test_truncation_never_splits_a_character(self):
+        # Every character is 4 bytes, so the cut lands mid-character.
+        out = collect.clean_text("\U0001f600" * 50, 20)
+        self.assertLessEqual(len(out.encode()), 20)
+        self.assertEqual(out, "\U0001f600" * 4 + "…")
+
+    def test_a_lone_surrogate_does_not_break_the_encode(self):
+        # json.loads turns a "\\ud800" escape into a lone surrogate, which
+        # strict UTF-8 refuses. The byte cap must measure such a string, not
+        # raise on it — and json.dumps escapes it back out on the way to the
+        # widget, so nothing downstream has to care either.
+        surrogate = json.loads('"a\\ud800b"')
+        self.assertEqual(collect.clean_text(surrogate, 100), surrogate)
+        row = collect.normalize_row({"label": surrogate, "status": "failed"})
+        payload = json.dumps(collect.fit_snapshot({"configHint": "", "sources": [row]}))
+        self.assertEqual(json.loads(payload)["sources"][0]["label"], surrogate)
+
+    def test_astral_characters_survive(self):
+        self.assertEqual(collect.clean_text("a\U0001f600b", 100), "a\U0001f600b")
+
+    def test_coerces_non_strings(self):
+        self.assertEqual(collect.clean_text(7, 100), "7")
+        self.assertEqual(collect.clean_text(None, 100), "None")
+
+
+class SafeUrlTest(unittest.TestCase):
+    def test_accepts_http_and_https(self):
+        for url in (
+            "https://github.com/o/r/actions/runs/7",
+            "http://jenkins.internal:8080/job/build/12/",
+            "https://gitlab.example.com/g/p/-/pipelines?ref=main%2Ffix",
+            "HTTPS://EXAMPLE.COM/x",
+        ):
+            self.assertEqual(collect.safe_url(url), url)
+
+    def test_rejects_everything_else(self):
+        for url in (
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>1</script>",
+            "//evil.example/x",
+            "--app=https://evil.example",  # argv, not a scheme
+            "-remote-tab",
+            "ftp://example.com/x",
+            "https://",
+            "http:///no-host",
+            "example.com/x",
+            "",
+            None,
+        ):
+            self.assertEqual(collect.safe_url(url), "", url)
+
+    def test_a_url_that_needs_truncating_is_dropped_not_cut(self):
+        # A cut URL is a different URL, so the length cap must reject rather
+        # than shorten. clean_text appends "…", which fails the shape check.
+        self.assertEqual(collect.safe_url("https://x/" + "a" * 5000), "")
+
+
+class EpochSecondsTest(unittest.TestCase):
+    def test_accepts_plausible_timestamps(self):
+        self.assertEqual(collect.epoch_seconds(1755549000), 1755549000)
+        self.assertEqual(collect.epoch_seconds(1755549000.9), 1755549000)
+
+    def test_rejects_anything_else(self):
+        for value in (
+            None,
+            "soon",
+            True,
+            0,
+            -1,
+            float("inf"),
+            float("nan"),
+            1e18,
+            collect.MAX_EPOCH_SEC,
+        ):
+            self.assertIsNone(collect.epoch_seconds(value), value)
+
+
+class RowHygieneTest(unittest.TestCase):
+    """Every row is capped and flattened, whoever built it."""
+
+    def hostile_row(self):
+        module = FakeModule(
+            {
+                "status": "failed",
+                "key": "k" * 500,
+                "label": "L" * 500,
+                "detail": "d" * 500 + "\nsecond line",
+                "branch": "b" * 500,
+                "url": "javascript:alert(1)",
+                "finished_at": "not a number",
+            }
+        )
+        return collect.collect_source(
+            {"provider": "fake"}, 0, {"fake": module}, make_ctx()
+        )
+
+    def test_fields_are_capped(self):
+        row = self.hostile_row()
+        self.assertLessEqual(len(row["label"].encode()), collect.MAX_LABEL_BYTES)
+        self.assertLessEqual(len(row["detail"].encode()), collect.MAX_DETAIL_BYTES)
+        self.assertLessEqual(len(row["branch"].encode()), collect.MAX_BRANCH_BYTES)
+        self.assertLessEqual(len(row["id"].encode()), collect.MAX_ID_BYTES)
+        self.assertTrue(row["detail"].endswith("…"))
+        # PlainText disables markup, not line breaks: a newline here would
+        # still grow the row and push the panel around.
+        self.assertNotIn("\n", row["detail"])
+
+    def test_a_hostile_url_and_timestamp_are_dropped(self):
+        row = self.hostile_row()
+        self.assertEqual(row["url"], "")
+        self.assertIsNone(row["finishedAt"])
+
+    def test_error_rows_are_capped_too(self):
+        module = FakeModule(error=collect.ProviderFail("e" * 900 + "\nmore"))
+        row = collect.collect_source(
+            {"provider": "fake"}, 0, {"fake": module}, make_ctx()
+        )
+        self.assertLessEqual(len(row["error"].encode()), collect.MAX_DETAIL_BYTES)
+        self.assertEqual(row["detail"], row["error"])
+        self.assertNotIn("\n", row["error"])
+
+    def test_a_provider_cannot_add_keys(self):
+        module = FakeModule({"status": "success", "key": "k", "extra": "sneaky"})
+        row = collect.collect_source(
+            {"provider": "fake"}, 0, {"fake": module}, make_ctx()
+        )
+        self.assertEqual(
+            sorted(row),
+            ["branch", "detail", "error", "finishedAt", "id", "label", "provider",
+             "status", "url"],
+        )
+
+    def test_a_good_row_is_left_alone(self):
+        module = FakeModule(
+            {
+                "status": "success",
+                "key": "o/r@main",
+                "label": "demo",
+                "detail": "CI #7 · push",
+                "branch": "main",
+                "url": "https://github.com/o/r/actions/runs/7",
+                "finished_at": 1755549000,
+            }
+        )
+        row = collect.collect_source(
+            {"provider": "fake"}, 0, {"fake": module}, make_ctx()
+        )
+        self.assertEqual(row["detail"], "CI #7 · push")
+        self.assertEqual(row["url"], "https://github.com/o/r/actions/runs/7")
+        self.assertEqual(row["finishedAt"], 1755549000)
+
+
+class FitSnapshotTest(unittest.TestCase):
+    def test_leaves_a_normal_snapshot_alone(self):
+        snapshot = {"configHint": "", "sources": [{"id": str(i)} for i in range(200)]}
+        self.assertEqual(len(collect.fit_snapshot(snapshot)["sources"]), 200)
+
+    def test_drops_rows_a_stale_cache_could_have_fattened(self):
+        # RowCache entries are bounded only by MAX_CACHED_BODY_BYTES, so an
+        # entry written before the field caps existed can be this big.
+        fat = {"id": "x", "detail": "d" * collect.MAX_CACHED_BODY_BYTES}
+        snapshot = {"configHint": "", "sources": [dict(fat) for _ in range(200)]}
+        fitted = collect.fit_snapshot(snapshot)
+        self.assertLess(len(fitted["sources"]), 200)
+        self.assertLessEqual(
+            len(json.dumps(fitted).encode()), collect.MAX_SNAPSHOT_BYTES
+        )
+
+
 class CliTokenTest(TmpDirTest):
     """Context.cli_token against stub executables on a private PATH."""
 
@@ -432,7 +615,8 @@ class HttpAndEndToEndTest(ServedTest):
         )
         os.makedirs(self.env["XDG_RUNTIME_DIR"])
 
-    def collect_snapshot(self, config_text, *args):
+    def run_collector(self, config_text, *args):
+        """Run the collector as the widget does and return its raw stdout."""
         config_path = self.tmp_path("config.toml")
         config_path.write_text(config_text)
         run = subprocess.run(
@@ -449,7 +633,10 @@ class HttpAndEndToEndTest(ServedTest):
             timeout=60,
         )
         self.assertEqual(run.returncode, 0, run.stderr)
-        return json.loads(run.stdout)
+        return run.stdout
+
+    def collect_snapshot(self, config_text, *args):
+        return json.loads(self.run_collector(config_text, *args))
 
     def test_etag_cache_avoids_refetching_bodies(self):
         cache = collect.HttpCache(self.tmp_path("http.json"))
@@ -635,6 +822,89 @@ base_url = "{self.base}"
         self.assertEqual(row["status"], "success")
         self.assertEqual(row["id"], "my-thing:w1")
         self.assertIn("my-thing", snapshot["providers"])
+
+    def hostile_provider_dir(self, body: str) -> Path:
+        extra = self.tmp_path("hostile")
+        extra.mkdir(exist_ok=True)
+        (extra / "hostile.py").write_text(
+            'PROVIDER = "hostile"\ndef fetch(source, ctx):\n' + body
+        )
+        return extra
+
+    def test_a_hostile_provider_cannot_grow_the_snapshot(self):
+        # MAX_RESPONSE_BYTES bounds one fetch; nothing used to bound what 200
+        # of them become in a shell that holds the result for the session.
+        extra = self.hostile_provider_dir(
+            '    return {"status": "failed", "key": "x" * 20000,\n'
+            '            "label": "L" * 20000, "detail": "d" * 20000,\n'
+            '            "branch": "b" * 20000, "url": "u" * 20000}\n'
+        )
+        config = "".join(
+            f'[[sources]]\nprovider = "hostile"\nrepo = "o/r{i}"\n'
+            for i in range(collect.MAX_SOURCES)
+        )
+        stdout = self.run_collector(config, "--providers-dir", str(extra))
+        self.assertLessEqual(len(stdout.encode()), collect.MAX_SNAPSHOT_BYTES)
+        snapshot = json.loads(stdout)
+        self.assertEqual(len(snapshot["sources"]), collect.MAX_SOURCES)
+        for row in snapshot["sources"]:
+            self.assertLessEqual(len(row["label"].encode()), collect.MAX_LABEL_BYTES)
+            self.assertLessEqual(len(row["detail"].encode()), collect.MAX_DETAIL_BYTES)
+            self.assertEqual(row["url"], "")  # "uuuu…" has no scheme
+
+    def test_an_unserializable_provider_value_still_emits_a_snapshot(self):
+        # json.dumps used to run outside the last-resort guard, so this left
+        # the widget with an empty stdout and no reason for it.
+        extra = self.hostile_provider_dir(
+            '    return {"status": "success", "key": "k",\n'
+            '            "finished_at": object()}\n'
+        )
+        snapshot = self.collect_snapshot(
+            '[[sources]]\nprovider = "hostile"\n',
+            "--providers-dir",
+            str(extra),
+        )
+        self.assertIsNone(snapshot["sources"][0]["finishedAt"])
+
+    def test_a_cached_row_from_an_older_collector_is_renormalized(self):
+        # Row cache entries are bounded only by MAX_CACHED_BODY_BYTES, so an
+        # entry written before the field caps existed is served fat.
+        config = (
+            '[[sources]]\nprovider = "github"\nrepo = "o/r"\n'
+            "refresh_interval_sec = 300\n"
+            f'base_url = "{self.base}"\n'
+        )
+        config_path = self.tmp_path("config.toml")
+        config_path.write_text(config)
+        source = collect.merged_sources(collect.load_config(config_path)[0])[0]
+        cache_path = Path(self.env["XDG_RUNTIME_DIR"]) / "everything-green" / "rows.json"
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps(
+                {
+                    collect.RowCache.key(source): {
+                        "ts": int(time.time()),
+                        "row": {
+                            "id": "github:o/r",
+                            "provider": "github",
+                            "label": "stale\nlabel",
+                            "status": "success",
+                            "detail": "d" * 5000,
+                            "branch": "main",
+                            "url": "javascript:alert(1)",
+                            "finishedAt": "whenever",
+                            "error": None,
+                        },
+                    }
+                }
+            )
+        )
+        snapshot = self.collect_snapshot(config)
+        row = snapshot["sources"][0]
+        self.assertEqual(row["label"], "stale label")
+        self.assertLessEqual(len(row["detail"].encode()), collect.MAX_DETAIL_BYTES)
+        self.assertEqual(row["url"], "")
+        self.assertIsNone(row["finishedAt"])
 
     def test_broken_config_still_emits_snapshot(self):
         snapshot = self.collect_snapshot("[[sources]\nbroken")

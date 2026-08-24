@@ -27,6 +27,71 @@ var STATUS_WORDS = {
   error: "ERROR"
 }
 
+// Mirrors the caps in collect.py. Denominated in characters here rather than
+// bytes: the shell only needs the display bound, the collector owns the byte
+// accounting. Re-applied on this side because the shell outlives every
+// collector run and must not depend on which collector wrote the snapshot.
+var MAX_ROWS = 200
+var MAX_LABEL_CHARS = 120
+var MAX_DETAIL_CHARS = 240
+var MAX_BRANCH_CHARS = 120
+var MAX_ID_CHARS = 200
+var MAX_PROVIDER_CHARS = 64
+var MAX_URL_CHARS = 1024
+var MAX_HINT_CHARS = 400
+var MAX_PATH_CHARS = 1024
+var MAX_EPOCH_SEC = 4102444800  // 2100-01-01
+
+// One line, at most `limit` characters. The panel renders these as
+// Text.PlainText, which disables markup but not line breaks, so flattening
+// whitespace is what keeps a remote name from growing its row. The collector
+// already does this in bytes; repeating it here costs nothing and means a
+// stale or hand-written snapshot cannot reach the panel unbounded.
+function cleanText(value, limit) {
+  if (value === undefined || value === null) return ""
+  var text = String(value).replace(/\s+/g, " ").replace(/^\s|\s$/g, "")
+  if (text.length <= limit) return text
+  return text.substring(0, Math.max(0, limit - 1)) + "…"
+}
+
+// The only URL the panel may hand to omarchy-launch-browser, or "". That
+// launcher forwards its argument to the browser as argv, so anything else is
+// either a scheme it would open as written ("javascript:", "file:", "data:")
+// or, with a leading "-", a browser flag. Requiring http(s) answers both.
+function safeUrl(value) {
+  if (value === undefined || value === null) return ""
+  var text = String(value)
+  // Length is a reject, not a truncate: a cut URL is a different URL, and
+  // shortening one would quietly point the click somewhere else.
+  if (text.length > MAX_URL_CHARS) return ""
+  return /^https?:\/\/[^\s\/][^\s]*$/i.test(text) ? text : ""
+}
+
+// A finishedAt the panel can do arithmetic on, or null.
+function epochSeconds(value) {
+  if (typeof value !== "number" || !isFinite(value)) return null
+  if (value <= 0 || value >= MAX_EPOCH_SEC) return null
+  return Math.floor(value)
+}
+
+// Rebuilt from exactly the nine documented keys, so nothing a provider
+// invented rides along into the object the shell holds for the session.
+function normalizeRow(row) {
+  var status = String(row.status || "unknown")
+  if (STATUS_ORDER.indexOf(status) < 0) status = "unknown"
+  return {
+    id: cleanText(row.id, MAX_ID_CHARS),
+    provider: cleanText(row.provider || "?", MAX_PROVIDER_CHARS),
+    label: cleanText(row.label, MAX_LABEL_CHARS),
+    status: status,
+    detail: cleanText(row.detail, MAX_DETAIL_CHARS),
+    branch: cleanText(row.branch, MAX_BRANCH_CHARS),
+    url: safeUrl(row.url),
+    finishedAt: epochSeconds(row.finishedAt),
+    error: row.error ? cleanText(row.error, MAX_DETAIL_CHARS) : null
+  }
+}
+
 function fileUrlToPath(url) {
   var s = String(url || "")
   if (s.indexOf("file://") === 0) s = s.substring(7)
@@ -56,9 +121,16 @@ function parseSnapshot(raw) {
     var data = JSON.parse(text)
     if (!data || typeof data !== "object") return null
     if (!Array.isArray(data.sources)) data.sources = []
-    data.sources = data.sources.filter(function(row) { return row && typeof row === "object" })
-    if (typeof data.configHint !== "string") data.configHint = ""
-    if (typeof data.configPath !== "string") data.configPath = ""
+    data.sources = data.sources
+      .filter(function(row) { return row && typeof row === "object" })
+      .slice(0, MAX_ROWS)
+      .map(normalizeRow)
+    data.configHint = cleanText(data.configHint, MAX_HINT_CHARS)
+    // Not cleanText: configPath is a filesystem path, and collapsing a run of
+    // spaces inside one would point the editor somewhere else.
+    data.configPath = typeof data.configPath === "string"
+      ? data.configPath.substring(0, MAX_PATH_CHARS)
+      : ""
     data.pollIntervalSec = pollInterval(data.pollIntervalSec)
     return data
   } catch (e) {
@@ -105,7 +177,10 @@ function alarming(sources) {
   return counts(sources).broken > 0
 }
 
-// What the bar button shows, per the barStyle setting.
+// What the bar button shows, per the barStyle setting. Everything this returns
+// is a glyph or an integer, never row text: the shell's WidgetButton label has
+// no elide and its implicitWidth tracks the string, so a remote value here
+// would stretch the bar itself.
 //   Icon:   just the verdict glyph
 //   Counts: a glyph+count pair per bucket that has members
 //   Auto:   the verdict glyph, plus a count when something is broken,
@@ -178,7 +253,7 @@ function firstBroken(sources) {
   var list = sources || []
   for (var i = 0; i < list.length; i++) {
     var status = String(list[i].status || "")
-    if ((status === "failed" || status === "error") && list[i].url) return list[i]
+    if ((status === "failed" || status === "error") && safeUrl(list[i].url)) return list[i]
   }
   return null
 }
@@ -202,7 +277,8 @@ function transitionMessages(previousSources, nextSources) {
     if (now !== "failed" && now !== "error") continue
     if (was === undefined || was === now) continue
     if (was === "failed" || was === "error") continue
-    messages.push(String(row.label || row.id) + (now === "error" ? " could not be checked" : " went red"))
+    messages.push(cleanText(row.label || row.id, MAX_LABEL_CHARS)
+      + (now === "error" ? " could not be checked" : " went red"))
   }
   if (alarming(previousSources) && !alarming(list) && counts(list).success > 0 && counts(list).total > 0)
     messages.push("Everything is green again")

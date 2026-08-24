@@ -42,7 +42,9 @@ import concurrent.futures
 import hashlib
 import importlib.util
 import json
+import math
 import os
+import re
 import selectors
 import shutil
 import signal
@@ -104,6 +106,38 @@ READ_CHUNK_BYTES = 64 * 1024
 # rather than asserted, so no tweak to one cap can desynchronize the others.
 MAX_CACHE_FILE_BYTES = 2 * MAX_CACHE_ENTRIES * (MAX_CACHED_BODY_BYTES + 1024)
 
+# Caps on what a fetched response is allowed to *become*. MAX_RESPONSE_BYTES
+# bounds one fetch; these bound the snapshot, which is a different problem:
+# the collector exits after a tick, but the shell holds the parsed snapshot
+# for the whole session, so 200 rows carrying a 256 KiB detail each is tens of
+# megabytes resident until logout. The sizes are what the panel can actually
+# show on one line, with room for the longest real values seen (a Jenkins
+# fullDisplayName, a GitLab pipeline name).
+MAX_LABEL_BYTES = 120
+MAX_DETAIL_BYTES = 240  # also the cap on an error message
+MAX_BRANCH_BYTES = 120
+MAX_ID_BYTES = 200
+MAX_PROVIDER_BYTES = 64
+MAX_URL_BYTES = 1024  # well past any real CI permalink
+MAX_HINT_BYTES = 400
+MAX_EPOCH_SEC = 4102444800  # 2100-01-01; past this it is not a timestamp
+
+# What MAX_SOURCES fully populated rows can legitimately weigh, with 2x slack
+# for JSON framing and key names. Derived from the field caps rather than
+# asserted, exactly like MAX_CACHE_FILE_BYTES above, so no tweak to one cap can
+# desynchronize the total.
+MAX_ROW_BYTES = (
+    MAX_ID_BYTES
+    + MAX_PROVIDER_BYTES
+    + MAX_LABEL_BYTES
+    + MAX_DETAIL_BYTES * 2  # detail and error
+    + MAX_BRANCH_BYTES
+    + MAX_URL_BYTES
+)
+MAX_SNAPSHOT_BYTES = 2 * (
+    MAX_SOURCES * (MAX_ROW_BYTES + 256) + MAX_HINT_BYTES + 4096
+)
+
 
 def config_home() -> Path:
     return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
@@ -140,6 +174,61 @@ def iso_to_epoch(value) -> int | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return int(parsed.timestamp())
+
+
+def clean_text(value, limit: int) -> str:
+    """Coerce ``value`` to a single-line string of at most ``limit`` UTF-8
+    bytes. One owner for every string a source contributes to the snapshot.
+
+    The panel renders these with textFormat: Text.PlainText, which disables
+    markup but not line breaks, so a remote name carrying a newline would
+    still grow its row and push the panel around. split() collapses every
+    whitespace character to one space, and an over-long result is cut on a
+    character boundary and marked with an ellipsis.
+
+    The encode is "replace" because a "\\ud800" escape in a JSON response
+    decodes to a lone surrogate, which strict UTF-8 refuses; a rendering
+    question this is not, but an uncaught exception here would be."""
+    text = " ".join(str(value).split())
+    encoded = text.encode("utf-8", "replace")
+    if len(encoded) <= limit:
+        return text
+    # "…" is 3 bytes, so the marked result is never over the limit. "ignore"
+    # drops the partial character the byte cut may have left behind.
+    return encoded[: max(0, limit - 3)].decode("utf-8", "ignore") + "…"
+
+
+# The same rule as Model.js safeUrl, deliberately character for character.
+# \Z rather than $, which in Python would also match before a trailing
+# newline; [^\s/] after the slashes is what rejects an empty host.
+SAFE_URL_RE = re.compile(r"https?://[^\s/][^\s]*\Z", re.IGNORECASE)
+
+
+def safe_url(value) -> str:
+    """The row URL, or "" when it is not something the panel may hand to
+    ``omarchy-launch-browser``. That launcher forwards its argument to the
+    browser as argv, so an unchecked value is both a scheme problem
+    ("javascript:", "file:", "data:" would be opened as written) and an argv
+    one (a leading "-" would be read as a browser flag). Requiring an http(s)
+    prefix answers both at once.
+
+    Length is a reject, not a truncate: a cut URL is a different URL, and
+    shortening one would quietly point the click somewhere else."""
+    text = str(value)
+    if len(text.encode("utf-8", "replace")) > MAX_URL_BYTES:
+        return ""
+    return text if SAFE_URL_RE.match(text) else ""
+
+
+def epoch_seconds(value) -> int | None:
+    """A ``finishedAt`` the panel can safely do arithmetic on, or None. The
+    bundled providers all go through ``iso_to_epoch``, but the field is a
+    provider-supplied slot and a third-party plugin may return anything."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or not 0 < value < MAX_EPOCH_SEC:
+        return None
+    return int(value)
 
 
 class ProviderFail(Exception):
@@ -669,23 +758,51 @@ def source_key_hint(source: dict, index: int) -> str:
     return str(index)
 
 
+def normalize_row(row: dict) -> dict:
+    """The one gate every row passes on its way into the snapshot. Rebuilds
+    the row from exactly the nine documented keys — so nothing a provider
+    invented, and nothing an older collector left in the row cache, rides
+    along — with every string capped and flattened to one line.
+
+    Applied at row construction rather than only before printing, so the row
+    cache stores what the panel would render and a cached hit needs no
+    second opinion."""
+    status = str(row.get("status") or "unknown")
+    if status not in STATUSES:
+        status = "unknown"
+    error = row.get("error")
+    return {
+        "id": clean_text(row.get("id") or "", MAX_ID_BYTES),
+        "provider": clean_text(row.get("provider") or "?", MAX_PROVIDER_BYTES),
+        "label": clean_text(row.get("label") or "", MAX_LABEL_BYTES),
+        "status": status,
+        "detail": clean_text(row.get("detail") or "", MAX_DETAIL_BYTES),
+        "branch": clean_text(row.get("branch") or "", MAX_BRANCH_BYTES),
+        "url": safe_url(row.get("url") or ""),
+        "finishedAt": epoch_seconds(row.get("finishedAt")),
+        "error": clean_text(error, MAX_DETAIL_BYTES) if error else None,
+    }
+
+
 def error_row(source: dict, index: int, message: str) -> dict:
     provider = source.get("provider") or "?"
     hint = source_key_hint(source, index)
     label = str(source.get("label") or "")
     if not label:
         label = hint if hint != str(index) else provider
-    return {
-        "id": str(source.get("id") or f"{provider}:{hint}"),
-        "provider": provider,
-        "label": label,
-        "status": "error",
-        "detail": message,
-        "branch": str(source.get("branch") or ""),
-        "url": "",
-        "finishedAt": None,
-        "error": message,
-    }
+    return normalize_row(
+        {
+            "id": str(source.get("id") or f"{provider}:{hint}"),
+            "provider": provider,
+            "label": label,
+            "status": "error",
+            "detail": message,
+            "branch": str(source.get("branch") or ""),
+            "url": "",
+            "finishedAt": None,
+            "error": message,
+        }
+    )
 
 
 def collect_source(source: dict, index: int, registry: dict, ctx: Context) -> dict:
@@ -711,21 +828,34 @@ def collect_source(source: dict, index: int, registry: dict, ctx: Context) -> di
             f"provider crashed: {type(error).__name__}: {error}",
         )
 
-    status = str(result.get("status", "unknown"))
-    if status not in STATUSES:
-        status = "unknown"
-    key = str(result.get("key") or source.get("id") or index)
-    return {
-        "id": str(source.get("id") or f"{canonical}:{key}"),
-        "provider": canonical,
-        "label": str(source.get("label") or result.get("label") or key),
-        "status": status,
-        "detail": str(result.get("detail") or ""),
-        "branch": str(result.get("branch") or source.get("branch") or ""),
-        "url": str(result.get("url") or ""),
-        "finishedAt": result.get("finished_at"),
-        "error": None,
-    }
+    # The key is capped before it is interpolated into the id and the label,
+    # so a remote value cannot reach either through the fallback path.
+    key = clean_text(result.get("key") or source.get("id") or index, MAX_ID_BYTES)
+    return normalize_row(
+        {
+            "id": str(source.get("id") or f"{canonical}:{key}"),
+            "provider": canonical,
+            "label": str(source.get("label") or result.get("label") or key),
+            "status": result.get("status", "unknown"),
+            "detail": result.get("detail") or "",
+            "branch": result.get("branch") or source.get("branch") or "",
+            "url": result.get("url") or "",
+            "finishedAt": result.get("finished_at"),
+            "error": None,
+        }
+    )
+
+
+def fit_snapshot(snapshot: dict) -> dict:
+    """Drop rows from the end until the serialized snapshot fits
+    MAX_SNAPSHOT_BYTES. The per-field caps already make this unreachable for
+    rows this collector built; it is here for the ones it did not — a row
+    cache written by an older version is bounded only by MAX_CACHED_BODY_BYTES
+    — and so that a field added later cannot quietly unbound the total."""
+    rows = snapshot["sources"]
+    while rows and len(json.dumps(snapshot).encode("utf-8")) > MAX_SNAPSHOT_BYTES:
+        rows.pop()
+    return snapshot
 
 
 def collect(args) -> dict:
@@ -752,7 +882,10 @@ def collect(args) -> dict:
     provider_hint = provider_errors[0] if provider_errors else ""
     # configHint is one slot in the snapshot: first applicable candidate
     # wins, broadest problem first.
-    hint = config_hint or truncated_hint or no_sources_hint or provider_hint
+    hint = clean_text(
+        config_hint or truncated_hint or no_sources_hint or provider_hint,
+        MAX_HINT_BYTES,
+    )
 
     cache = HttpCache(cache_dir() / "http-cache.json", enabled=not args.no_cache)
     rows_cache = RowCache(cache_dir() / "rows.json", enabled=not args.no_cache)
@@ -777,7 +910,9 @@ def collect(args) -> dict:
         if cached is None:
             due.append(index)
         else:
-            rows[index] = cached
+            # Re-normalized rather than trusted: an entry written by an older
+            # collector predates the field caps.
+            rows[index] = normalize_row(cached)
 
     if due:
         workers = max(1, min(8, len(due)))
@@ -806,15 +941,17 @@ def collect(args) -> dict:
     cache.save()
     rows_cache.save()
 
-    return {
-        "ok": True,
-        "generatedAt": int(time.time()),
-        "configPath": str(config_path),
-        "configHint": hint,
-        "providers": canonical_names(registry),
-        "pollIntervalSec": min(intervals) if intervals else 0,
-        "sources": rows,
-    }
+    return fit_snapshot(
+        {
+            "ok": True,
+            "generatedAt": int(time.time()),
+            "configPath": str(config_path),
+            "configHint": hint,
+            "providers": canonical_names(registry),
+            "pollIntervalSec": min(intervals) if intervals else 0,
+            "sources": rows,
+        }
+    )
 
 
 def main(argv=None) -> int:
@@ -870,18 +1007,26 @@ def main(argv=None) -> int:
         return 0
 
     try:
-        snapshot = collect(args)
+        # Serializing inside the guard is the point: a third-party provider can
+        # return a value json cannot encode, and a TypeError raised while
+        # printing would leave the widget with an empty stdout and no reason.
+        payload = json.dumps(collect(args))
     except Exception as error:  # absolute last resort: still emit JSON
-        snapshot = {
-            "ok": False,
-            "generatedAt": int(time.time()),
-            "configPath": "",
-            "configHint": f"collector crashed: {type(error).__name__}: {error}",
-            "providers": [],
-            "pollIntervalSec": 0,
-            "sources": [],
-        }
-    print(json.dumps(snapshot))
+        payload = json.dumps(
+            {
+                "ok": False,
+                "generatedAt": int(time.time()),
+                "configPath": "",
+                "configHint": clean_text(
+                    f"collector crashed: {type(error).__name__}: {error}",
+                    MAX_HINT_BYTES,
+                ),
+                "providers": [],
+                "pollIntervalSec": 0,
+                "sources": [],
+            }
+        )
+    print(payload)
     return 0
 
 

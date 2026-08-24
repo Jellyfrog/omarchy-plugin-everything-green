@@ -12,7 +12,8 @@ const Model = new Function(source + `
   ; return { parseSnapshot, counts, verdict, glyph, statusWord, alarming,
              barText, verticalLines, verdictTitle, relativeTime,
              rowMeta, firstBroken, transitionMessages, emptySnapshot,
-             fileUrlToPath }
+             fileUrlToPath, cleanText, safeUrl, normalizeRow,
+             MAX_ROWS, MAX_DETAIL_CHARS, MAX_LABEL_CHARS }
 `)()
 
 const row = (id, status, extra) => Object.assign({ id, status, label: id, url: "https://x/" + id }, extra || {})
@@ -87,5 +88,70 @@ const parsed = Model.parseSnapshot('{"sources": [{"id": "a"}, null, "junk"], "ge
 assert.strictEqual(parsed.sources.length, 1)
 assert.strictEqual(parsed.configHint, "")
 assert.strictEqual(Model.fileUrlToPath("file:///a%20b/c.py"), "/a b/c.py")
+
+// cleanText: one line, no control or format characters, capped
+assert.strictEqual(Model.cleanText("a\nb\tc", 100), "a b c")
+assert.strictEqual(Model.cleanText("a\u{1f600}b", 100), "a\u{1f600}b")  // astral kept
+assert.strictEqual(Model.cleanText("  padded  ", 100), "padded")
+assert.strictEqual(Model.cleanText(undefined, 100), "")
+assert.strictEqual(Model.cleanText(0, 100), "0")
+assert.strictEqual(Model.cleanText("x".repeat(500), 20).length, 20)
+assert.ok(Model.cleanText("x".repeat(500), 20).endsWith("…"))
+
+// safeUrl is the gate before omarchy-launch-browser: http(s) only, and a
+// too-long url is rejected rather than cut into a different one
+assert.strictEqual(Model.safeUrl("https://github.com/o/r/actions/runs/7"),
+  "https://github.com/o/r/actions/runs/7")
+assert.strictEqual(Model.safeUrl("http://jenkins.internal:8080/job/b/12/"),
+  "http://jenkins.internal:8080/job/b/12/")
+for (const bad of ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x",
+                   "//evil.example/x", "--app=https://evil.example", "-remote-tab",
+                   "ftp://example.com/x", "http:///no-host", "example.com/x",
+                   "", null, undefined])
+  assert.strictEqual(Model.safeUrl(bad), "", "expected " + bad + " to be rejected")
+assert.strictEqual(Model.safeUrl("https://x/" + "a".repeat(5000)), "")
+
+// normalizeRow: capped fields, fixed key set, hostile url and timestamp gone
+const hostile = Model.normalizeRow({
+  id: "i".repeat(500), provider: "p", label: "L".repeat(500),
+  status: "purple", detail: "d".repeat(500) + "\nsecond", branch: "b".repeat(500),
+  url: "javascript:alert(1)", finishedAt: "whenever", error: "e".repeat(500),
+  extra: "sneaky"
+})
+assert.deepStrictEqual(Object.keys(hostile).sort(),
+  ["branch", "detail", "error", "finishedAt", "id", "label", "provider", "status", "url"])
+assert.strictEqual(hostile.status, "unknown")
+assert.strictEqual(hostile.url, "")
+assert.strictEqual(hostile.finishedAt, null)
+assert.ok(hostile.detail.length <= Model.MAX_DETAIL_CHARS)
+assert.ok(!hostile.detail.includes("\n"))
+assert.strictEqual(Model.normalizeRow({ finishedAt: 1755549000 }).finishedAt, 1755549000)
+assert.strictEqual(Model.normalizeRow({ finishedAt: true }).finishedAt, null)
+assert.strictEqual(Model.normalizeRow({ finishedAt: Infinity }).finishedAt, null)
+
+// parseSnapshot normalizes every row and caps how many it keeps
+const dirty = Model.parseSnapshot(JSON.stringify({
+  configHint: "h".repeat(5000) + "\nmore",
+  sources: Array.from({ length: Model.MAX_ROWS + 20 }, (_, i) => ({
+    id: "r" + i, status: "failed", label: "L".repeat(500),
+    url: i === 0 ? "javascript:alert(1)" : "https://x/" + i
+  }))
+}))
+assert.strictEqual(dirty.sources.length, Model.MAX_ROWS)
+assert.ok(dirty.sources[0].label.length <= Model.MAX_LABEL_CHARS)
+assert.strictEqual(dirty.sources[0].url, "")
+assert.strictEqual(dirty.sources[1].url, "https://x/1")
+assert.ok(!dirty.configHint.includes("\n"))
+
+// firstBroken skips a row whose url the gate rejected
+assert.strictEqual(Model.firstBroken(dirty.sources).id, "r1")
+assert.strictEqual(
+  Model.firstBroken([{ id: "a", status: "failed", url: "javascript:alert(1)" }]), null)
+
+// a notification body is capped before it reaches the daemon
+assert.ok(Model.transitionMessages(
+  [{ id: "a", status: "success" }],
+  [{ id: "a", status: "failed", label: "L".repeat(500) }]
+)[0].length <= Model.MAX_LABEL_CHARS + " went red".length)
 
 console.log("model_check: all assertions passed")

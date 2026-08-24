@@ -224,7 +224,10 @@ you:
 - `basic_auth(user, secret)`, `quote(text)`, `iso_to_epoch(text)`, `timeout`
 - `ctx.Fail("message")` for errors the user should see
 
-Return at least `{"status": …}`. Everything else is optional.
+Return at least `{"status": …}`. Everything else is optional. Every string you
+return is normalized to one line and capped before it reaches the panel, and a
+`url` that is not `http(s)` yields a row that is simply not clickable — so
+return what you have and let the collector worry about the shape.
 [providers/github.py](providers/github.py) is the reference version, with
 comments all the way through.
 
@@ -251,6 +254,9 @@ The plugin runs no scripts when you install or remove it. While it runs, it:
   set any;
 - calls `omarchy-launch-browser`, `omarchy-launch-editor`, and
   `omarchy-notification-send` for clicks, config editing, and failure notices.
+  Only an `http://` or `https://` row URL is ever opened: the launcher hands
+  its argument to the browser as written, so a row whose URL is anything else
+  simply does not respond to a click.
 
 ### Limits
 
@@ -275,9 +281,22 @@ chunked response declares no length, and a hostile host can under-report a
 | Your config file | 4 MiB |
 | `token_cmd` output, `token_file` | 64 KiB, and the command is killed with its process group |
 | `[[sources]]` entries watched | the first 200 |
+| A row's label / branch | 120 bytes |
+| A row's detail or error message | 240 bytes |
+| A row's id | 200 bytes |
+| A row's URL | 1 KiB, `http(s)` only — a longer one is dropped, never cut |
+| The config hint | 400 bytes |
+| The whole snapshot | derived from the field caps, so 200 full rows always fit |
 
 The response cap is sized from what the APIs actually send: the largest body
 seen in a live cache was 15 KiB.
+
+The row caps are a separate concern from the response cap: the collector exits
+after every tick, but the bar holds the parsed snapshot for the whole session,
+so what one 256 KiB response is allowed to *become* matters as much as the
+response itself. Every string a source contributes is flattened to one line,
+capped, and rendered as plain text — so markup in a pipeline name stays
+visible as markup rather than being drawn as markup.
 
 ## Update or remove
 
