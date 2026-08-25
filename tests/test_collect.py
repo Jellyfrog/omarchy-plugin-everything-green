@@ -1197,6 +1197,54 @@ class ProviderRefreshDefaultTest(TmpDirTest):
         self.assertEqual(interval({"refresh_interval_sec": 60}), 60)
         self.assertEqual(interval({"refresh_interval_sec": 0}), 0)
 
+    def test_a_broken_provider_default_degrades_instead_of_crashing(self):
+        """A provider module is as allowed to be buggy as a config file: a
+        non-numeric DEFAULT_REFRESH_SEC must fall back to every-tick and an
+        oversized one must hit the 1h clamp — the snapshot stays ok: true
+        either way, and nothing sneaks past the interval bounds."""
+        providers = self.tmp_path("providers")
+        os.makedirs(providers)
+        (providers / "typo_default.py").write_text(
+            'PROVIDER = "typo-default"\n'
+            'DEFAULT_REFRESH_SEC = "three hundred"\n'
+            "def fetch(source, ctx):\n"
+            '    return {"status": "success", "key": "x"}\n'
+        )
+        (providers / "huge_default.py").write_text(
+            'PROVIDER = "huge-default"\n'
+            "DEFAULT_REFRESH_SEC = 10**18\n"
+            "def fetch(source, ctx):\n"
+            '    return {"status": "success", "key": "x"}\n'
+        )
+        config_path = self.tmp_path("config.toml")
+        config_path.write_text(
+            '[[sources]]\nprovider = "typo-default"\n'
+            '[[sources]]\nprovider = "huge-default"\n'
+        )
+        args = argparse.Namespace(
+            config=str(config_path),
+            timeout=1.0,
+            budget=2.0,
+            providers_dir=[str(providers)],
+            no_cache=False,
+        )
+        with unittest.mock.patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": str(self.tmp_path("runtime"))}
+        ):
+            os.makedirs(self.tmp_path("runtime"), exist_ok=True)
+            snapshot = collect.collect(args)
+        self.assertTrue(snapshot["ok"])
+        # min() of the two resolved defaults: the typo fell back to 0.
+        self.assertEqual(snapshot["pollIntervalSec"], 0)
+        # And the huge one was clamped, not passed through: alone, it polls
+        # at the 1h cap rather than in the year 10^10.
+        config_path.write_text('[[sources]]\nprovider = "huge-default"\n')
+        with unittest.mock.patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": str(self.tmp_path("runtime"))}
+        ):
+            snapshot = collect.collect(args)
+        self.assertEqual(snapshot["pollIntervalSec"], collect.MAX_REFRESH_SEC)
+
     def test_snapshot_poll_interval_reflects_the_provider_default(self):
         """End to end through collect(): an unconfigured github-prs source is
         row-cache eligible, so pollIntervalSec picks up the 300s floor (the

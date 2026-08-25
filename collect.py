@@ -364,7 +364,12 @@ def read_file_capped(path, limit: int) -> bytes | None:
 def refresh_interval(value, default: int = 0) -> int:
     """Normalize a ``refresh_interval_sec`` setting. 0 (the default) means
     "fetch on every tick"; anything else is clamped to 15s..1h. Garbage falls
-    back to ``default`` rather than raising: config is user input."""
+    back to ``default`` rather than raising: config is user input.
+
+    ``default`` is returned as-is, so it must already be validated — a value
+    that comes from anywhere untrusted (a provider module's
+    DEFAULT_REFRESH_SEC included) goes through this function once on its own
+    before it may serve as another call's fallback."""
     if value is None:
         return default
     try:
@@ -961,10 +966,20 @@ def collect(args) -> dict:
     # A provider that cannot be fetched cheaply (no ETags to revalidate)
     # declares its own DEFAULT_REFRESH_SEC; an explicit config value — on the
     # source or global — still wins, and an explicit 0 still means every tick.
+    # The declared value is itself validated first: a provider module is as
+    # allowed to be buggy as a config file, and an unclamped or non-numeric
+    # default must degrade (to every-tick, or to the 1h cap), never crash the
+    # snapshot or smuggle an interval past the 15s..1h clamp.
     intervals = [
         refresh_interval(
             source.get("refresh_interval_sec"),
-            getattr(registry.get(source.get("provider", "")), "DEFAULT_REFRESH_SEC", 0),
+            refresh_interval(
+                getattr(
+                    registry.get(source.get("provider", "")),
+                    "DEFAULT_REFRESH_SEC",
+                    None,
+                )
+            ),
         )
         for source in sources
     ]
