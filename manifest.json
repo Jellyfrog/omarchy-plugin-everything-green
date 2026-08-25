@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "jellyfrog.everything-green",
   "name": "Everything Green",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "author": "Jellyfrog",
   "license": "MIT",
-  "description": "The latest CI/CD statuses — GitHub Actions, GitLab CI, Argo CD, Jenkins, and your own providers — as one glyph in the Omarchy bar.",
+  "description": "The latest CI/CD statuses \u2014 GitHub Actions, GitLab CI, Argo CD, Jenkins, your open pull requests, and your own providers \u2014 as one glyph in the Omarchy bar.",
   "kinds": [
     "bar-widget"
   ],
@@ -21,7 +21,9 @@
       "pipelines",
       "builds",
       "green",
-      "status"
+      "status",
+      "pr",
+      "pull requests"
     ],
     "allowMultiple": true,
     "defaultSection": "right"

@@ -39,8 +39,19 @@ class FakeCtx:
         self.cli_tokens = dict(cli_tokens or {})
 
     def get_json(self, url, headers=None, insecure=False):
+        return self._record(url, headers, insecure, None)
+
+    def post_json(self, url, payload, headers=None, insecure=False):
+        return self._record(url, headers, insecure, payload)
+
+    def _record(self, url, headers, insecure, body):
         self.requests.append(
-            {"url": url, "headers": dict(headers or {}), "insecure": insecure}
+            {
+                "url": url,
+                "headers": dict(headers or {}),
+                "insecure": insecure,
+                "body": body,
+            }
         )
         if isinstance(self.payload, Exception):
             raise self.payload
@@ -407,6 +418,201 @@ class JenkinsTest(unittest.TestCase):
     def test_missing_config_fails(self):
         with self.assertRaises(FakeCtx.Fail):
             self.provider.fetch({"job": "x"}, FakeCtx())
+
+
+class GithubPrsTest(unittest.TestCase):
+    provider = REGISTRY["github-prs"]
+
+    @staticmethod
+    def pr(number=1, state="SUCCESS", repo="o/r", updated="2026-08-18T12:00:00Z"):
+        rollup = {"state": state} if state else None
+        return {
+            "number": number,
+            "url": f"https://github.com/{repo}/pull/{number}",
+            "updatedAt": updated,
+            "repository": {"nameWithOwner": repo},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]},
+        }
+
+    @classmethod
+    def payload(cls, *prs):
+        return {"data": {"search": {"nodes": list(prs)}}}
+
+    def fetch(self, source=None, payload=None):
+        ctx = FakeCtx(payload if payload is not None else self.payload())
+        source = {"user": "jf", "token": "t", **(source or {})}
+        return self.provider.fetch(source, ctx), ctx
+
+    def test_registered_under_aliases(self):
+        self.assertIs(REGISTRY["github-pull-requests"], self.provider)
+        self.assertIs(REGISTRY["gh-prs"], self.provider)
+
+    def test_all_green(self):
+        row, ctx = self.fetch(payload=self.payload(self.pr(1), self.pr(2)))
+        self.assertEqual(row["status"], "success")
+        self.assertEqual(row["key"], "prs:jf")
+        self.assertEqual(row["label"], "PRs jf")
+        self.assertEqual(row["detail"], "2 open PRs · all green")
+        self.assertEqual(row["finished_at"], NOON)
+        self.assertEqual(ctx.requests[0]["url"], "https://api.github.com/graphql")
+        self.assertEqual(ctx.requests[0]["headers"]["Authorization"], "Bearer t")
+
+    def test_one_request_however_many_prs(self):
+        """The whole point of GraphQL here: the cost does not grow with the
+        number of PRs, the way a REST status-per-PR walk would."""
+        many = self.payload(*[self.pr(n) for n in range(1, 26)])
+        row, ctx = self.fetch(payload=many)
+        self.assertEqual(len(ctx.requests), 1)
+        self.assertEqual(row["detail"], "25 open PRs · all green")
+
+    def test_worst_pr_wins_and_is_named(self):
+        row, _ = self.fetch(
+            payload=self.payload(
+                self.pr(1), self.pr(2, "FAILURE", repo="o/other"), self.pr(3, "PENDING")
+            )
+        )
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["detail"], "3 open PRs · o/other#2 failing")
+        self.assertEqual(row["url"], "https://github.com/o/other/pull/2")
+
+    def test_pending_when_nothing_is_red(self):
+        row, _ = self.fetch(payload=self.payload(self.pr(1), self.pr(2, "PENDING")))
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(row["detail"], "2 open PRs · o/r#2 pending")
+
+    def test_singular_count(self):
+        row, _ = self.fetch(payload=self.payload(self.pr(1)))
+        self.assertEqual(row["detail"], "1 open PR · all green")
+
+    def test_rollup_state_mapping(self):
+        for state, expected in [
+            ("SUCCESS", "success"),
+            ("FAILURE", "failed"),
+            ("ERROR", "failed"),
+            ("PENDING", "pending"),
+            ("EXPECTED", "pending"),
+            ("SOMETHING_NEW", "unknown"),
+        ]:
+            with self.subTest(state=state):
+                row, _ = self.fetch(payload=self.payload(self.pr(1, state)))
+                self.assertEqual(row["status"], expected)
+
+    def test_pr_without_checks_is_unknown_not_failed(self):
+        row, _ = self.fetch(payload=self.payload(self.pr(1, None)))
+        self.assertEqual(row["status"], "unknown")
+        self.assertEqual(row["detail"], "1 open PR · o/r#1 unchecked")
+
+    def test_green_pr_outranks_a_checkless_one(self):
+        """Model.js's verdict ladder puts success above unknown; the rollup
+        inside a row must agree with the rollup across rows."""
+        row, _ = self.fetch(payload=self.payload(self.pr(1, None), self.pr(2)))
+        self.assertEqual(row["status"], "success")
+
+    def test_no_prs(self):
+        row, _ = self.fetch()
+        self.assertEqual(row["status"], "unknown")
+        self.assertEqual(row["detail"], "no open pull requests")
+        self.assertIn("/search?q=", row["url"])
+
+    def test_default_query_excludes_drafts(self):
+        _, ctx = self.fetch()
+        query = ctx.requests[0]["body"]["variables"]["q"]
+        self.assertEqual(query, "is:pr is:open author:jf sort:updated-desc -is:draft")
+
+    def test_include_drafts(self):
+        _, ctx = self.fetch({"include_drafts": True})
+        self.assertNotIn("-is:draft", ctx.requests[0]["body"]["variables"]["q"])
+
+    def test_leading_at_on_the_user_is_tolerated(self):
+        _, ctx = self.fetch({"user": "@jf"})
+        self.assertIn("author:jf ", ctx.requests[0]["body"]["variables"]["q"])
+
+    def test_query_travels_as_a_variable(self):
+        """A config query is data, not GraphQL source: it must never reach the
+        query text, or a stray brace would be parsed as part of it."""
+        _, ctx = self.fetch({"query": 'is:pr author:jf "} evil {"'})
+        body = ctx.requests[0]["body"]
+        self.assertEqual(body["variables"]["q"], 'is:pr author:jf "} evil {"')
+        self.assertNotIn("evil", body["query"])
+
+    def test_raw_query_is_used_verbatim(self):
+        _, ctx = self.fetch({"query": "is:pr review-requested:jf"})
+        self.assertEqual(
+            ctx.requests[0]["body"]["variables"]["q"], "is:pr review-requested:jf"
+        )
+
+    def test_limit_is_clamped(self):
+        for given, expected in [(None, 20), (5, 5), (500, 50), (0, 1), ("x", 20)]:
+            with self.subTest(limit=given):
+                _, ctx = self.fetch({"limit": given} if given is not None else {})
+                self.assertEqual(ctx.requests[0]["body"]["variables"]["n"], expected)
+
+    def test_missing_user_and_query_fails(self):
+        with self.assertRaises(FakeCtx.Fail):
+            self.provider.fetch({"token": "t"}, FakeCtx(self.payload()))
+
+    def test_missing_token_fails_before_the_request(self):
+        ctx = FakeCtx(self.payload())
+        with self.assertRaises(FakeCtx.Fail) as caught:
+            self.provider.fetch({"user": "jf"}, ctx)
+        self.assertIn("anonymous", str(caught.exception))
+        self.assertEqual(ctx.requests, [])
+
+    def test_auth_none_still_needs_a_token(self):
+        """GraphQL has no anonymous mode, so "none" cannot mean what it means
+        for the REST providers. Say so instead of sending a doomed request."""
+        with self.assertRaises(FakeCtx.Fail):
+            self.provider.fetch({"user": "jf", "auth": "none"}, FakeCtx(self.payload()))
+
+    def test_gh_cli_token_fallback(self):
+        ctx = FakeCtx(self.payload(), cli_tokens={"gh": "from-cli"})
+        self.provider.fetch({"user": "jf"}, ctx)
+        self.assertEqual(ctx.cli_calls[0][:2], ["gh", "auth"])
+        self.assertIn("github.com", ctx.cli_calls[0])
+        self.assertEqual(ctx.requests[0]["headers"]["Authorization"], "Bearer from-cli")
+
+    def test_graphql_errors_arrive_as_a_200(self):
+        payload = {"data": None, "errors": [{"message": "Bad credentials"}]}
+        with self.assertRaises(FakeCtx.Fail) as caught:
+            self.provider.fetch({"user": "jf", "token": "t"}, FakeCtx(payload))
+        self.assertIn("Bad credentials", str(caught.exception))
+
+    def test_non_pull_request_nodes_are_ignored(self):
+        """An issue matches no fragment and arrives as an empty node."""
+        row, _ = self.fetch(payload=self.payload({}, self.pr(1)))
+        self.assertEqual(row["detail"], "1 open PR · all green")
+
+    def test_enterprise_base_url(self):
+        for base, expected in [
+            ("https://api.github.com", "https://api.github.com/graphql"),
+            ("https://ghe.example.com/api/v3", "https://ghe.example.com/api/graphql"),
+            ("https://ghe.example.com/api", "https://ghe.example.com/api/graphql"),
+        ]:
+            with self.subTest(base=base):
+                _, ctx = self.fetch({"base_url": base})
+                self.assertEqual(ctx.requests[0]["url"], expected)
+
+    def test_enterprise_links_stay_on_the_enterprise_host(self):
+        row, _ = self.fetch({"base_url": "https://ghe.example.com/api/v3"})
+        self.assertTrue(row["url"].startswith("https://ghe.example.com/search?"))
+
+    def test_every_row_survives_the_collector_gate(self):
+        """Whatever this provider returns has to come out of normalize_row
+        intact — a url safe_url rejects would silently become "", and an
+        unclickable red row drops out of firstBroken and the notifications."""
+        cases = [
+            self.payload(),
+            self.payload(self.pr(1)),
+            self.payload(self.pr(1, "FAILURE")),
+            self.payload(self.pr(1, None)),
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                row, _ = self.fetch({"query": "is:pr author:jf"}, payload)
+                gated = collect.normalize_row({**row, "finishedAt": row.get("finished_at")})
+                self.assertIn(gated["status"], collect.STATUSES)
+                self.assertNotEqual(gated["url"], "")
+                self.assertEqual(gated["detail"], row["detail"])
 
 
 if __name__ == "__main__":

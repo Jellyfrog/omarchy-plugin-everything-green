@@ -597,21 +597,61 @@ class Context:
         return "Basic " + base64.b64encode(raw).decode()
 
     # -- http -------------------------------------------------------------
-    def get_json(self, url: str, headers: dict | None = None, insecure: bool = False):
-        """GET ``url`` and decode JSON, with transparent ETag revalidation.
-        Raises ProviderFail with a short, token-free message on any error."""
+    @staticmethod
+    def _headers(headers: dict | None) -> dict:
         headers = dict(headers or {})
         headers.setdefault("Accept", "application/json")
         headers.setdefault("User-Agent", USER_AGENT)
+        return headers
+
+    def get_json(self, url: str, headers: dict | None = None, insecure: bool = False):
+        """GET ``url`` and decode JSON, with transparent ETag revalidation.
+        Raises ProviderFail with a short, token-free message on any error."""
+        headers = self._headers(headers)
         cache_key = self._cache.key(
             url, headers.get("Authorization", "") or headers.get("PRIVATE-TOKEN", "")
         )
         cached = self._cache.get(cache_key)  # a disabled cache holds nothing
         if cached:
             headers["If-None-Match"] = cached["etag"]
-
-        ssl_context = ssl._create_unverified_context() if insecure else None
         request = urllib.request.Request(url, headers=headers)
+        return self._send(request, insecure, cache_key, cached)
+
+    def post_json(
+        self,
+        url: str,
+        payload,
+        headers: dict | None = None,
+        insecure: bool = False,
+    ):
+        """POST ``payload`` as JSON and decode the JSON reply. Shares the
+        timeout, the response cap and the token-free errors of ``get_json``.
+
+        The ETag cache is deliberately skipped: its key is url+auth, which
+        cannot tell two POSTs to one endpoint apart, and the APIs that need
+        POST at all (GraphQL) do not send ETags. So a POST costs a full
+        response every tick, and a source on such a provider wants its own
+        ``refresh_interval_sec`` — the row cache is the only one it gets."""
+        headers = self._headers(headers)
+        headers.setdefault("Content-Type", "application/json")
+        try:
+            body = json.dumps(payload).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            raise ProviderFail(f"could not encode the request body: {error}") from error
+        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        return self._send(request, insecure)
+
+    def _send(
+        self,
+        request: urllib.request.Request,
+        insecure: bool,
+        cache_key: str | None = None,
+        cached: dict | None = None,
+    ):
+        """Send one prepared request and decode the JSON body. Passing a
+        ``cache_key`` opts into ETag storage and 304 revalidation; without one
+        nothing is read from or written to the cache."""
+        ssl_context = ssl._create_unverified_context() if insecure else None
         # One deadline covers the whole request: connect, headers and body
         # share the timeout, so a slow server cannot stretch one request to
         # twice the budget.
@@ -623,7 +663,7 @@ class Context:
                 raw = read_capped(response, MAX_RESPONSE_BYTES, started + self.timeout)
                 body = raw.decode("utf-8", "replace")
                 etag = response.headers.get("ETag")
-                if etag:
+                if cache_key and etag:
                     self._cache.put(cache_key, etag, body, size=len(raw))
         except urllib.error.HTTPError as error:
             error.close()  # an HTTPError is an open response: leaks the socket

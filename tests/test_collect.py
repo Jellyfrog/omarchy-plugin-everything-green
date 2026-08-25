@@ -1068,5 +1068,103 @@ class CardinalityAndFileSizeTest(TmpDirTest):
         self.assertEqual(sorted(collect.HttpCache(path).entries), ["1", "2", "3"])
 
 
+class PostHandler(QuietHandler):
+    """Echoes the posted body back, with an ETag it should never get to use."""
+
+    last_headers = None
+    last_body = None
+    status = 200
+    pad = 0
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        PostHandler.last_body = self.rfile.read(length)
+        PostHandler.last_headers = dict(self.headers)
+        if PostHandler.status != 200:
+            self.send_response(PostHandler.status)
+            self.end_headers()
+            return
+        payload = {"echo": json.loads(PostHandler.last_body or b"{}")}
+        if PostHandler.pad:
+            payload["pad"] = "x" * PostHandler.pad
+        body = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("ETag", '"post-v1"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class PostJsonTest(ServedTest):
+    """Context.post_json: everything get_json guarantees, minus the cache."""
+
+    handler_class = PostHandler
+
+    def setUp(self):
+        super().setUp()
+        PostHandler.last_headers = None
+        PostHandler.last_body = None
+        PostHandler.status = 200
+        PostHandler.pad = 0
+        self.cache_path = self.tmp_path("http-cache.json")
+        self.cache = collect.HttpCache(self.cache_path, enabled=True)
+        self.ctx = collect.Context(timeout=5, cache=self.cache)
+
+    def post(self, payload, **kwargs):
+        return self.ctx.post_json(f"{self.base}/graphql", payload, **kwargs)
+
+    def test_round_trips_the_payload(self):
+        sent = {"query": "{ viewer { login } }", "variables": {"q": "is:pr", "n": 5}}
+        self.assertEqual(self.post(sent), {"echo": sent})
+        self.assertEqual(json.loads(PostHandler.last_body), sent)
+
+    def test_sets_json_content_type_and_the_shared_defaults(self):
+        self.post({"a": 1}, headers={"Authorization": "Bearer t"})
+        self.assertEqual(PostHandler.last_headers["Content-Type"], "application/json")
+        self.assertEqual(PostHandler.last_headers["User-Agent"], collect.USER_AGENT)
+        self.assertEqual(PostHandler.last_headers["Authorization"], "Bearer t")
+
+    def test_an_explicit_content_type_wins(self):
+        self.post({"a": 1}, headers={"Content-Type": "application/graphql+json"})
+        self.assertEqual(
+            PostHandler.last_headers["Content-Type"], "application/graphql+json"
+        )
+
+    def test_nothing_is_cached_even_though_the_server_sends_an_etag(self):
+        """The cache key is url+auth, which cannot tell two POSTs to one
+        endpoint apart — so a POST must stay out of the cache entirely, not
+        merely miss it."""
+        self.post({"n": 1})
+        self.post({"n": 2})
+        self.cache.save()
+        self.assertEqual(self.cache.entries, {})
+        self.assertFalse(self.cache_path.exists())
+        self.assertNotIn("If-None-Match", PostHandler.last_headers)
+
+    def test_oversize_response_is_refused(self):
+        PostHandler.pad = collect.MAX_RESPONSE_BYTES + 1
+        with self.assertRaises(collect.ProviderFail) as caught:
+            self.post({"a": 1})
+        self.assertIn("larger than", str(caught.exception))
+
+    def test_http_errors_get_the_shared_token_free_message(self):
+        PostHandler.status = 401
+        with self.assertRaises(collect.ProviderFail) as caught:
+            self.post({"a": 1}, headers={"Authorization": "Bearer supersecret"})
+        message = str(caught.exception)
+        self.assertIn("authentication failed", message)
+        self.assertNotIn("supersecret", message)
+
+    def test_an_unserializable_payload_fails_cleanly(self):
+        with self.assertRaises(collect.ProviderFail) as caught:
+            self.post({"bad": object()})
+        self.assertIn("could not encode", str(caught.exception))
+
+    def test_network_errors_become_provider_fails(self):
+        with self.assertRaises(collect.ProviderFail):
+            self.ctx.post_json("http://127.0.0.1:1/graphql", {"a": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

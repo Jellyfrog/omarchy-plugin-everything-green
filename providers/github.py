@@ -10,14 +10,18 @@ defines:
   fetch(source, ctx)
             called once per configured source, in a worker thread. ``source``
             is the merged config table for the entry; ``ctx`` offers
-            ``get_json(url, headers=..., insecure=...)``, ``token(source,
-            *default_env_names)``, ``cli_token(argv)``, ``basic_auth(user,
-            secret)``, ``quote(text)``, ``iso_to_epoch(text)``, ``timeout``
-            and the ``ctx.Fail`` exception for clean, user-facing errors.
+            ``get_json(url, headers=..., insecure=...)``,
+            ``post_json(url, payload, headers=..., insecure=...)``,
+            ``token(source, *default_env_names)``, ``cli_token(argv)``,
+            ``basic_auth(user, secret)``, ``quote(text)``,
+            ``iso_to_epoch(text)``, ``timeout`` and the ``ctx.Fail`` exception
+            for clean, user-facing errors.
 
-All network access goes through ``ctx.get_json``. It is where the timeouts,
-the response size caps, the ETag cache, and the token-free error messages
-live, so a provider that reaches for urllib itself gives all of that up.
+All network access goes through ``ctx.get_json`` or ``ctx.post_json``. They
+are where the timeouts, the response size caps, the ETag cache, and the
+token-free error messages live, so a provider that reaches for urllib itself
+gives all of that up. Prefer ``get_json``: only ``post_json`` skips the ETag
+cache, so it pays for a full response on every tick.
 
 ``fetch`` returns a dict with:
   status       required — one of: success, failed, warning, running,

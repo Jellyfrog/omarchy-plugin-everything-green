@@ -65,6 +65,27 @@ branch = "master"
 label = "rebuild sync"
 refresh_interval_sec = 900
 
+# ── GitHub pull requests ────────────────────────────────────────────────────
+# One row for all of a user's open PRs, red as soon as any of their checks go
+# red. Unlike every other source this one always needs a token — the GraphQL
+# API it uses has no anonymous access — but your `gh` login covers it, and it
+# stays one request per tick however many PRs you have open.
+#
+# It is also the one source that cannot use the ETag cache (see the README),
+# so give it a refresh_interval_sec rather than fetching it every tick.
+
+# [[sources]]
+# provider = "github-prs"
+# user = "jellyfrog"           # whose PRs to watch
+# label = "my PRs"             # optional: the name shown in the panel
+# refresh_interval_sec = 300
+# include_drafts = false       # optional: drafts are skipped by default
+# limit = 20                   # optional: PRs to inspect, at most 50
+#
+# query replaces the search built from user, and is used exactly as written —
+# for PRs waiting on you, one org, or anything the GitHub search box accepts:
+# query = "is:pr is:open review-requested:jellyfrog"
+
 # ── GitLab CI ───────────────────────────────────────────────────────────────
 # Private projects use your `glab` login automatically, or a personal access
 # token with read_api scope.

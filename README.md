@@ -95,12 +95,14 @@ It takes one HTTP API and turns its answer into the shared set of statuses
 | Provider | Watches | Source keys |
 | --- | --- | --- |
 | `github` | latest workflow run of a repo | `repo` (required), `branch`, `workflow` (file name or numeric id), `base_url` (GitHub Enterprise), `auth` |
+| `github-prs` | checks across a user's open PRs | `user` (required unless `query`), `query`, `limit`, `include_drafts`, `base_url` (GitHub Enterprise) |
 | `gitlab` | latest pipeline of a project | `project` (path or id, required), `branch`, `base_url` (self-hosted), `auth` |
 | `argocd` | application health + sync | `server`, `app` (both required), `insecure` |
 | `jenkins` | last build of a job | `base_url`, `job` (both required), `username`, `insecure` |
 
 Each provider also answers to a few older names, so `github-actions`, `gha`,
 `gitlab-ci`, `argo`, and `argo-cd` still work in configs you already have.
+`github-prs` also answers to `github-pull-requests` and `gh-prs`.
 
 Every source costs exactly one request per tick. That is why `workflow` takes
 a file name or a numeric id but not a display name like `CodeQL`: translating
@@ -112,6 +114,41 @@ CodeQL's default code scanning setup, for one — can only be named by id:
 gh api repos/OWNER/REPO/actions/workflows \
   --jq '.workflows[] | "\(.id)\t\(.name)\t\(.path)"'
 ```
+
+### Your pull requests
+
+`github-prs` answers "are my PRs green?" the same way the rest of the widget
+answers "is master green?" — as **one row**, red as soon as any one of the
+watched PRs has failing checks. The row names the offending PR and links
+straight to it:
+
+```toml
+[[sources]]
+provider = "github-prs"
+user = "jellyfrog"
+refresh_interval_sec = 300
+```
+
+Draft PRs are skipped unless you set `include_drafts = true`, and `limit`
+(default 20, at most 50) bounds how many PRs are inspected. `query` replaces
+the search entirely and is used exactly as written, so anything the GitHub
+search box accepts works — PRs waiting on your review, one org, closed PRs:
+
+```toml
+query = "is:pr is:open review-requested:jellyfrog"
+```
+
+Two things set this provider apart from the others. It **always needs a
+token**, because the GraphQL API it uses has no anonymous access — your `gh`
+login covers that, so there is usually nothing to do. And it is the only
+provider that cannot use the ETag cache, so every tick costs a full response
+rather than a cheap `304`. Give it a `refresh_interval_sec` and it is fetched
+on that schedule instead of on every tick.
+
+It still costs exactly one request per tick, whether you have two PRs open or
+fifty: the REST API cannot report checks without a call per PR, so this
+provider asks GraphQL for every PR *and* its check rollup in a single query,
+for a single rate-limit point.
 
 Every provider also takes `label` (the name shown in the panel),
 `enabled = false`, and the token keys below. When several sources of the same
@@ -145,13 +182,16 @@ logged-in CLI (GitHub and GitLab only), and finally no token at all. Set
 `auth = "none"` on a source to always go without one.
 
 If you make a token by hand, this is what it needs to be allowed to do:
-GitHub *Actions: read*, GitLab *read_api*, Argo CD an account or role token
+GitHub *Actions: read* (and *Pull requests: read* for `github-prs`, plus
+*Contents: read* on any private repo whose checks you want to see), GitLab
+*read_api*, Argo CD an account or role token
 that can *get* applications, and Jenkins a user API token. A token is only
 ever sent to the host you configured, and it never shows up in output or logs.
 
 The collector uses ETags, so checking a pipeline that has not changed is
 cheap. GitHub answers `304 Not Modified`, which does not count against your
-rate limit.
+rate limit. The exception is `github-prs`: GraphQL sends no ETags, so that
+source pays for a full response every time it is fetched.
 
 ## Controls
 
@@ -245,7 +285,8 @@ The plugin runs no scripts when you install or remove it. While it runs, it:
 
 - runs the bundled `collect.py` with the system `python3` (standard library
   only) on the refresh interval;
-- sends HTTPS GET requests only to the API hosts named in your config;
+- sends HTTPS requests only to the API hosts named in your config — GET
+  everywhere except `github-prs`, whose GraphQL query is a POST;
 - saves ETags, response bodies, and the last row for each source under
   `$XDG_RUNTIME_DIR/everything-green/`;
 - asks a logged-in `gh` or `glab` CLI for its token when a GitHub or GitLab
