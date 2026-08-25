@@ -73,6 +73,13 @@ STATUSES = (
     "error",  # the collector could not fetch this source
 )
 
+# Worst first: how N statuses roll up into one, for any provider whose source
+# aggregates several results into a single row. The same ladder Model.js's
+# verdict() applies across rows, so one red result inside a row reads exactly
+# like one red row on the board — success outranks unknown at the tail, so a
+# green result beside an unknowable one rolls up green.
+WORST_FIRST = ("failed", "warning", "running", "pending", "success", "unknown")
+
 APP = "everything-green"
 PLUGIN_DIR = Path(__file__).resolve().parent
 USER_AGENT = "everything-green-omarchy-plugin"
@@ -520,6 +527,15 @@ class Context:
     quote = staticmethod(lambda text: urllib.parse.quote(str(text), safe=""))
     iso_to_epoch = staticmethod(iso_to_epoch)
 
+    @staticmethod
+    def worst_status(statuses) -> str:
+        """Roll several normalized statuses into the one worst of them, on
+        the same ladder the shell uses to summarize the whole board."""
+        for status in WORST_FIRST:
+            if status in statuses:
+                return status
+        return "unknown"
+
     def __init__(self, timeout: float, cache: HttpCache):
         self.timeout = timeout
         self._cache = cache
@@ -611,11 +627,8 @@ class Context:
         cache_key = self._cache.key(
             url, headers.get("Authorization", "") or headers.get("PRIVATE-TOKEN", "")
         )
-        cached = self._cache.get(cache_key)  # a disabled cache holds nothing
-        if cached:
-            headers["If-None-Match"] = cached["etag"]
         request = urllib.request.Request(url, headers=headers)
-        return self._send(request, insecure, cache_key, cached)
+        return self._send(request, insecure, cache_key)
 
     def post_json(
         self,
@@ -627,11 +640,11 @@ class Context:
         """POST ``payload`` as JSON and decode the JSON reply. Shares the
         timeout, the response cap and the token-free errors of ``get_json``.
 
-        The ETag cache is deliberately skipped: its key is url+auth, which
-        cannot tell two POSTs to one endpoint apart, and the APIs that need
-        POST at all (GraphQL) do not send ETags. So a POST costs a full
-        response every tick, and a source on such a provider wants its own
-        ``refresh_interval_sec`` — the row cache is the only one it gets."""
+        The ETag cache is skipped because it has nothing to offer here: the
+        APIs that need POST at all (GraphQL) do not send ETags, so there is
+        never anything to revalidate. A POST therefore costs a full response
+        every time — which is why a provider built on this declares a
+        DEFAULT_REFRESH_SEC and leans on the row cache instead."""
         headers = self._headers(headers)
         headers.setdefault("Content-Type", "application/json")
         try:
@@ -646,11 +659,14 @@ class Context:
         request: urllib.request.Request,
         insecure: bool,
         cache_key: str | None = None,
-        cached: dict | None = None,
     ):
         """Send one prepared request and decode the JSON body. Passing a
-        ``cache_key`` opts into ETag storage and 304 revalidation; without one
-        nothing is read from or written to the cache."""
+        ``cache_key`` opts into the whole ETag protocol — the If-None-Match
+        header, storage, and 304 replay live here; without one nothing is
+        read from or written to the cache."""
+        cached = self._cache.get(cache_key) if cache_key else None
+        if cached:
+            request.add_header("If-None-Match", cached["etag"])
         ssl_context = ssl._create_unverified_context() if insecure else None
         # One deadline covers the whole request: connect, headers and body
         # share the timeout, so a slow server cannot stretch one request to
@@ -810,7 +826,7 @@ def source_key_hint(source: dict, index: int) -> str:
     """Best-effort stable identity for a source when its provider could not
     supply one (error rows). Mirrors the ``key`` conventions of the bundled
     providers so a source keeps one id whether the fetch works or fails."""
-    for field in ("repo", "project", "app", "job", "server", "base_url"):
+    for field in ("repo", "project", "app", "job", "user", "query", "server", "base_url"):
         value = str(source.get(field) or "").strip().strip("/")
         if value:
             branch = str(source.get("branch") or "").strip()
@@ -942,8 +958,15 @@ def collect(args) -> dict:
     # A source with its own refresh_interval_sec is served from the row cache
     # until it comes due; everything else is fetched on every tick.
     now = int(time.time())
+    # A provider that cannot be fetched cheaply (no ETags to revalidate)
+    # declares its own DEFAULT_REFRESH_SEC; an explicit config value — on the
+    # source or global — still wins, and an explicit 0 still means every tick.
     intervals = [
-        refresh_interval(source.get("refresh_interval_sec")) for source in sources
+        refresh_interval(
+            source.get("refresh_interval_sec"),
+            getattr(registry.get(source.get("provider", "")), "DEFAULT_REFRESH_SEC", 0),
+        )
+        for source in sources
     ]
     # Only a source with an interval can ever hit the row cache, so only
     # those pay for the serialize-and-hash key.

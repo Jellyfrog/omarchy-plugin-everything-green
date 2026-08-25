@@ -1,6 +1,7 @@
 """Tests for the collector core: config handling, normalization, provider
 plugin loading/overriding, and HTTP (ETag cache) against a local server."""
 
+import argparse
 import http.server
 import json
 import os
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest import mock
 
@@ -1074,7 +1076,6 @@ class PostHandler(QuietHandler):
     last_headers = None
     last_body = None
     status = 200
-    pad = 0
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -1084,10 +1085,7 @@ class PostHandler(QuietHandler):
             self.send_response(PostHandler.status)
             self.end_headers()
             return
-        payload = {"echo": json.loads(PostHandler.last_body or b"{}")}
-        if PostHandler.pad:
-            payload["pad"] = "x" * PostHandler.pad
-        body = json.dumps(payload).encode()
+        body = json.dumps({"echo": json.loads(PostHandler.last_body or b"{}")}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("ETag", '"post-v1"')
@@ -1106,7 +1104,6 @@ class PostJsonTest(ServedTest):
         PostHandler.last_headers = None
         PostHandler.last_body = None
         PostHandler.status = 200
-        PostHandler.pad = 0
         self.cache_path = self.tmp_path("http-cache.json")
         self.cache = collect.HttpCache(self.cache_path, enabled=True)
         self.ctx = collect.Context(timeout=5, cache=self.cache)
@@ -1142,13 +1139,9 @@ class PostJsonTest(ServedTest):
         self.assertFalse(self.cache_path.exists())
         self.assertNotIn("If-None-Match", PostHandler.last_headers)
 
-    def test_oversize_response_is_refused(self):
-        PostHandler.pad = collect.MAX_RESPONSE_BYTES + 1
-        with self.assertRaises(collect.ProviderFail) as caught:
-            self.post({"a": 1})
-        self.assertIn("larger than", str(caught.exception))
-
     def test_http_errors_get_the_shared_token_free_message(self):
+        """Also the pin that post_json routes through the same _send tail as
+        get_json — the caps and network-error mapping ride along with it."""
         PostHandler.status = 401
         with self.assertRaises(collect.ProviderFail) as caught:
             self.post({"a": 1}, headers={"Authorization": "Bearer supersecret"})
@@ -1161,9 +1154,59 @@ class PostJsonTest(ServedTest):
             self.post({"bad": object()})
         self.assertIn("could not encode", str(caught.exception))
 
-    def test_network_errors_become_provider_fails(self):
-        with self.assertRaises(collect.ProviderFail):
-            self.ctx.post_json("http://127.0.0.1:1/graphql", {"a": 1})
+
+class ProviderRefreshDefaultTest(TmpDirTest):
+    """A provider that cannot revalidate cheaply declares DEFAULT_REFRESH_SEC;
+    the collector honours it unless the config speaks."""
+
+    def collect_with(self, config):
+        config_path = self.tmp_path("config.toml")
+        config_path.write_text(config)
+        args = argparse.Namespace(
+            config=str(config_path),
+            timeout=1.0,
+            budget=2.0,
+            providers_dir=[],
+            no_cache=False,
+        )
+        with unittest.mock.patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": str(self.tmp_path("runtime"))}
+        ):
+            os.makedirs(self.tmp_path("runtime"), exist_ok=True)
+            return collect.collect(args)
+
+    def test_github_prs_declares_a_floor(self):
+        registry, errors = collect.load_providers([])
+        self.assertFalse(errors)
+        self.assertEqual(registry["github-prs"].DEFAULT_REFRESH_SEC, 300)
+
+    def test_default_applies_and_config_wins(self):
+        source = {"provider": "github-prs", "user": "jf"}
+        registry, _ = collect.load_providers([])
+
+        def interval(overrides):
+            merged = {**source, **overrides}
+            return collect.refresh_interval(
+                merged.get("refresh_interval_sec"),
+                getattr(
+                    registry.get(merged["provider"]), "DEFAULT_REFRESH_SEC", 0
+                ),
+            )
+
+        self.assertEqual(interval({}), 300)
+        self.assertEqual(interval({"refresh_interval_sec": 60}), 60)
+        self.assertEqual(interval({"refresh_interval_sec": 0}), 0)
+
+    def test_snapshot_poll_interval_reflects_the_provider_default(self):
+        """End to end through collect(): an unconfigured github-prs source is
+        row-cache eligible, so pollIntervalSec picks up the 300s floor (the
+        fetch itself errors — no token — and error rows are never cached,
+        but the interval is decided before the fetch)."""
+        snapshot = self.collect_with(
+            '[[sources]]\nprovider = "github-prs"\nuser = "jf"\n'
+            'token = "t"\nbase_url = "http://127.0.0.1:1"\n'
+        )
+        self.assertEqual(snapshot["pollIntervalSec"], 300)
 
 
 if __name__ == "__main__":

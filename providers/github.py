@@ -14,14 +14,14 @@ defines:
             ``post_json(url, payload, headers=..., insecure=...)``,
             ``token(source, *default_env_names)``, ``cli_token(argv)``,
             ``basic_auth(user, secret)``, ``quote(text)``,
-            ``iso_to_epoch(text)``, ``timeout`` and the ``ctx.Fail`` exception
-            for clean, user-facing errors.
+            ``iso_to_epoch(text)``, ``worst_status(statuses)`` (roll several
+            results into one status, on the shell's own ladder), ``timeout``
+            and the ``ctx.Fail`` exception for clean, user-facing errors.
 
-All network access goes through ``ctx.get_json`` or ``ctx.post_json``. They
-are where the timeouts, the response size caps, the ETag cache, and the
-token-free error messages live, so a provider that reaches for urllib itself
-gives all of that up. Prefer ``get_json``: only ``post_json`` skips the ETag
-cache, so it pays for a full response on every tick.
+All network access goes through ``ctx.get_json`` or ``ctx.post_json``
+(which skips the ETag cache — see collect.py). They are where the timeouts,
+the response size caps, the ETag cache, and the token-free error messages
+live, so a provider that reaches for urllib itself gives all of that up.
 
 ``fetch`` returns a dict with:
   status       required — one of: success, failed, warning, running,

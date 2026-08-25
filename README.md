@@ -140,10 +140,10 @@ query = "is:pr is:open review-requested:jellyfrog"
 
 Two things set this provider apart from the others. It **always needs a
 token**, because the GraphQL API it uses has no anonymous access — your `gh`
-login covers that, so there is usually nothing to do. And it is the only
-provider that cannot use the ETag cache, so every tick costs a full response
-rather than a cheap `304`. Give it a `refresh_interval_sec` and it is fetched
-on that schedule instead of on every tick.
+login covers that, so there is usually nothing to do. And GraphQL sends no
+ETags, so it can never revalidate for free; the source is therefore fetched
+every 5 minutes rather than on every tick, unless your config sets its own
+`refresh_interval_sec`.
 
 It still costs exactly one request per tick, whether you have two PRs open or
 fifty: the REST API cannot report checks without a call per PR, so this
@@ -191,7 +191,8 @@ ever sent to the host you configured, and it never shows up in output or logs.
 The collector uses ETags, so checking a pipeline that has not changed is
 cheap. GitHub answers `304 Not Modified`, which does not count against your
 rate limit. The exception is `github-prs`: GraphQL sends no ETags, so that
-source pays for a full response every time it is fetched.
+source pays for a full response every time it is fetched — which is why it
+defaults to a 5-minute refresh interval instead of every tick.
 
 ## Controls
 
@@ -285,8 +286,9 @@ The plugin runs no scripts when you install or remove it. While it runs, it:
 
 - runs the bundled `collect.py` with the system `python3` (standard library
   only) on the refresh interval;
-- sends HTTPS requests only to the API hosts named in your config — GET
-  everywhere except `github-prs`, whose GraphQL query is a POST;
+- sends HTTPS requests only to the API hosts named in your config — GET,
+  and POST where a provider needs it (the bundled `github-prs` GraphQL
+  query is the only one today);
 - saves ETags, response bodies, and the last row for each source under
   `$XDG_RUNTIME_DIR/everything-green/`;
 - asks a logged-in `gh` or `glab` CLI for its token when a GitHub or GitLab

@@ -14,7 +14,6 @@ lookup and a status call for every PR found. The GraphQL API returns every PR
 *with* its ``statusCheckRollup`` in a single query, for a single rate-limit
 point, no matter how many PRs come back. That is why this is the one bundled
 provider that POSTs — and so the only one that cannot use the ETag cache.
-Give the source its own ``refresh_interval_sec``; the row cache is all it has.
 
 Config keys:
   user            GitHub login whose open PRs to watch. Required unless
@@ -29,13 +28,17 @@ Config keys:
   include_drafts  Count draft PRs too (default false: a red draft is usually
                   not yet actionable).
   base_url        For GitHub Enterprise (default https://api.github.com).
-  auth            "auto" (default). There is no "none": see below.
   token / token_cmd / token_file / token_env — see README "Tokens"
 
 Auth resolution mirrors the ``github`` provider: explicit token config, then
 GITHUB_TOKEN / GH_TOKEN, then a logged-in ``gh`` CLI. Unlike that provider
 there is no anonymous fallback, because the GraphQL API has none — a source
 that cannot resolve a token fails with that as its message rather than a 401.
+
+GraphQL sends no ETags, so this source can never revalidate for free. That is
+why DEFAULT_REFRESH_SEC exists: unless the config sets refresh_interval_sec
+itself, the collector serves this source from the row cache and re-fetches it
+every five minutes rather than on every tick.
 """
 
 from urllib.parse import urlparse
@@ -46,6 +49,9 @@ ALIASES = ("github-pull-requests", "gh-prs")
 API_VERSION = "2022-11-28"
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
+# No ETags means no free revalidation, so without a configured
+# refresh_interval_sec the collector re-fetches this source on this schedule.
+DEFAULT_REFRESH_SEC = 300
 
 # GitHub rolls every check and commit status on a PR's head into one state.
 # A PR with no checks at all has no rollup, which is "unknown", not "failed".
@@ -56,13 +62,6 @@ ROLLUP_MAP = {
     "PENDING": "pending",
     "EXPECTED": "pending",
 }
-
-# The ladder Model.js's verdict() applies across rows, applied here across the
-# PRs inside one row, so one red PR in a source reads exactly like one red
-# source on the board. Note the tail: "success" outranks "unknown", so a green
-# PR next to a check-less one rolls up green. This is not STATUS_ORDER and not
-# collect.STATUSES; neither of those is this ordering.
-WORST_FIRST = ("failed", "warning", "running", "pending", "success", "unknown")
 
 # How the rollup reads in the detail line when it is not all green.
 STATUS_WORD = {
@@ -104,9 +103,7 @@ def web_base(base: str) -> str:
     """The browser-facing origin for a REST base, for links we build ourselves
     (every link that comes from the API is used as sent)."""
     parsed = urlparse(base)
-    if (parsed.hostname or "") == "api.github.com":
-        return "https://github.com"
-    if not parsed.scheme or not parsed.netloc:
+    if not parsed.scheme or not parsed.netloc or parsed.hostname == "api.github.com":
         return "https://github.com"
     return f"{parsed.scheme}://{parsed.netloc}"
 
@@ -124,13 +121,6 @@ def rollup_status(node: dict) -> str:
     commit = (commits[0] or {}).get("commit") if commits else None
     rollup = (commit or {}).get("statusCheckRollup") or {}
     return ROLLUP_MAP.get(str(rollup.get("state") or ""), "unknown")
-
-
-def worst_status(statuses) -> str:
-    for status in WORST_FIRST:
-        if status in statuses:
-            return status
-    return "unknown"
 
 
 def first_error(errors) -> str:
@@ -157,14 +147,12 @@ def fetch(source, ctx):
         if not source.get("include_drafts", False):
             query += " -is:draft"
 
-    token = None
-    if str(source.get("auth", "auto")).strip().lower() != "none":
-        token = ctx.token(source, "GITHUB_TOKEN", "GH_TOKEN")
-        if not token:
-            hostname = urlparse(base).hostname or "github.com"
-            if hostname == "api.github.com":
-                hostname = "github.com"
-            token = ctx.cli_token(["gh", "auth", "token", "--hostname", hostname])
+    token = ctx.token(source, "GITHUB_TOKEN", "GH_TOKEN")
+    if not token:
+        hostname = urlparse(base).hostname or "github.com"
+        if hostname == "api.github.com":
+            hostname = "github.com"
+        token = ctx.cli_token(["gh", "auth", "token", "--hostname", hostname])
     if not token:
         raise ctx.Fail("needs a token: the GraphQL API has no anonymous access")
 
@@ -190,50 +178,37 @@ def fetch(source, ctx):
         if isinstance(node, dict) and node.get("url")
     ]
 
-    key = f"prs:{user or query}"
-    label = f"PRs {user}" if user else "PRs"
-    search_url = (
-        f"{web_base(base)}/search?q={ctx.quote(query)}&type=pullrequests"
-    )
-    if not nodes:
-        return {
-            "status": "unknown",
-            "key": key,
-            "label": label,
-            "detail": "no open pull requests",
-            "url": search_url,
-        }
-
-    statuses = [rollup_status(node) for node in nodes]
-    overall = worst_status(statuses)
+    # The collector namespaces this into the row id as "github-prs:<key>",
+    # and source_key_hint mirrors it from the config alone, so the id stays
+    # the same whether the fetch works or fails.
+    key = user or query
+    url = f"{web_base(base)}/search?q={ctx.quote(query)}&type=pullrequests"
     total = len(nodes)
     counted = f"{total} open PR" + ("" if total == 1 else "s")
-
-    if overall == "success":
-        return {
-            "status": overall,
-            "key": key,
-            "label": label,
-            "detail": f"{counted} · all green",
-            "url": search_url,
-            "finished_at": newest(nodes, ctx),
-        }
-
-    culprit = nodes[statuses.index(overall)]
-    repo = str((culprit.get("repository") or {}).get("nameWithOwner") or "")
-    ref = f"{repo}#{culprit.get('number')}" if repo else f"PR #{culprit.get('number')}"
+    detail = f"{counted} · all green"
+    overall = "unknown"
+    if not nodes:
+        detail = "no open pull requests"
+    else:
+        statuses = [rollup_status(node) for node in nodes]
+        overall = ctx.worst_status(statuses)
+        if overall != "success":
+            culprit = nodes[statuses.index(overall)]
+            repo = str((culprit.get("repository") or {}).get("nameWithOwner") or "")
+            ref = f"{repo}#{culprit['number']}" if repo else f"PR #{culprit['number']}"
+            detail = f"{counted} · {ref} {STATUS_WORD.get(overall, overall)}"
+            url = culprit["url"]  # every node was filtered on having one
     return {
         "status": overall,
         "key": key,
-        "label": label,
-        "detail": f"{counted} · {ref} {STATUS_WORD.get(overall, overall)}",
-        "url": culprit.get("url") or search_url,
+        "label": f"PRs {user}" if user else "PRs",
+        "detail": detail,
+        "url": url,
         "finished_at": newest(nodes, ctx),
     }
 
 
 def newest(nodes, ctx):
     """The most recent update across the PRs — the row's "as of"."""
-    stamps = [ctx.iso_to_epoch(node.get("updatedAt")) for node in nodes]
-    stamps = [stamp for stamp in stamps if stamp]
-    return max(stamps) if stamps else None
+    stamps = (ctx.iso_to_epoch(node.get("updatedAt")) for node in nodes)
+    return max(filter(None, stamps), default=None)

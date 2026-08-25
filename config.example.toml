@@ -71,14 +71,13 @@ refresh_interval_sec = 900
 # API it uses has no anonymous access — but your `gh` login covers it, and it
 # stays one request per tick however many PRs you have open.
 #
-# It is also the one source that cannot use the ETag cache (see the README),
-# so give it a refresh_interval_sec rather than fetching it every tick.
+# GraphQL sends no ETags, so this source is fetched every 5 minutes rather
+# than on every tick; set refresh_interval_sec yourself to change that.
 
 # [[sources]]
 # provider = "github-prs"
 # user = "jellyfrog"           # whose PRs to watch
 # label = "my PRs"             # optional: the name shown in the panel
-# refresh_interval_sec = 300
 # include_drafts = false       # optional: drafts are skipped by default
 # limit = 20                   # optional: PRs to inspect, at most 50
 #

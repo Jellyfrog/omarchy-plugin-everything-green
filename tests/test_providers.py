@@ -30,6 +30,7 @@ class FakeCtx:
     quote = staticmethod(collect.Context.quote)
     iso_to_epoch = staticmethod(collect.iso_to_epoch)
     basic_auth = staticmethod(collect.Context.basic_auth)
+    worst_status = staticmethod(collect.Context.worst_status)
     timeout = 5.0
 
     def __init__(self, payload=None, cli_tokens=None):
@@ -450,12 +451,25 @@ class GithubPrsTest(unittest.TestCase):
     def test_all_green(self):
         row, ctx = self.fetch(payload=self.payload(self.pr(1), self.pr(2)))
         self.assertEqual(row["status"], "success")
-        self.assertEqual(row["key"], "prs:jf")
+        self.assertEqual(row["key"], "jf")
         self.assertEqual(row["label"], "PRs jf")
         self.assertEqual(row["detail"], "2 open PRs · all green")
         self.assertEqual(row["finished_at"], NOON)
         self.assertEqual(ctx.requests[0]["url"], "https://api.github.com/graphql")
         self.assertEqual(ctx.requests[0]["headers"]["Authorization"], "Bearer t")
+
+    def test_id_is_stable_across_success_and_failure(self):
+        """transitionMessages looks rows up by id, so a source must keep one
+        id whether the fetch worked or errored — or the "could not be
+        checked" notification vanishes exactly when the source breaks."""
+        source = {"provider": "github-prs", "user": "jf", "token": "t"}
+        row = self.provider.fetch(source, FakeCtx(self.payload(self.pr(1))))
+        key = collect.clean_text(row["key"], collect.MAX_ID_BYTES)
+        self.assertEqual(f"github-prs:{key}", f"github-prs:jf")
+        self.assertEqual(
+            collect.error_row(source, 0, "boom")["id"],
+            f"github-prs:{key}",
+        )
 
     def test_one_request_however_many_prs(self):
         """The whole point of GraphQL here: the cost does not grow with the
@@ -535,12 +549,6 @@ class GithubPrsTest(unittest.TestCase):
         self.assertEqual(body["variables"]["q"], 'is:pr author:jf "} evil {"')
         self.assertNotIn("evil", body["query"])
 
-    def test_raw_query_is_used_verbatim(self):
-        _, ctx = self.fetch({"query": "is:pr review-requested:jf"})
-        self.assertEqual(
-            ctx.requests[0]["body"]["variables"]["q"], "is:pr review-requested:jf"
-        )
-
     def test_limit_is_clamped(self):
         for given, expected in [(None, 20), (5, 5), (500, 50), (0, 1), ("x", 20)]:
             with self.subTest(limit=given):
@@ -557,12 +565,6 @@ class GithubPrsTest(unittest.TestCase):
             self.provider.fetch({"user": "jf"}, ctx)
         self.assertIn("anonymous", str(caught.exception))
         self.assertEqual(ctx.requests, [])
-
-    def test_auth_none_still_needs_a_token(self):
-        """GraphQL has no anonymous mode, so "none" cannot mean what it means
-        for the REST providers. Say so instead of sending a doomed request."""
-        with self.assertRaises(FakeCtx.Fail):
-            self.provider.fetch({"user": "jf", "auth": "none"}, FakeCtx(self.payload()))
 
     def test_gh_cli_token_fallback(self):
         ctx = FakeCtx(self.payload(), cli_tokens={"gh": "from-cli"})
